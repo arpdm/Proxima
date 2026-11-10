@@ -12,6 +12,7 @@ from proxima_model.components.fuel_generator import FuelGenerator
 from proxima_model.world_system.world_system_defs import (
     EventType,
     SectorType,
+    ResourceType,
     calculate_payload_mass_kg,
     get_flight_distance_km,
 )
@@ -169,7 +170,7 @@ class TransportationSector:
             amount: Amount allocated
         """
         if recipient_sector == self._config.sector_name:
-            if resource == "He3_kg":
+            if resource == ResourceType.HE3.value:
                 self._stocks.he3_kg += amount
                 self._fuel_request_pending = False
 
@@ -183,7 +184,7 @@ class TransportationSector:
             self.event_bus.publish(
                 EventType.RESOURCE_REQUEST.value,
                 requesting_sector=self._config.sector_name,
-                resource="He3_kg",  # TODO: Use enums for resouurce names
+                resource=ResourceType.HE3.value,
                 amount=self._config.he3_request_threshold_kg,
             )
             self._fuel_request_pending = True

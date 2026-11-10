@@ -113,6 +113,14 @@ class SectorType(Enum):
     PERFORMANCE = "performance"
 
 
+class ResourceType(Enum):
+    """Raw/ISRU resource stock keys shared across sectors (manufacturing, transportation, ...)."""
+
+    HE3 = "He3_kg"
+    WATER = "H2O_kg"
+    REGOLITH = "FeTiO3_kg"
+
+
 # =============================================================================
 # MODULE AND EQUIPMENT DEFINITIONS
 # =============================================================================
@@ -180,6 +188,12 @@ class MetricCategory(Enum):
     ENVIRONMENT = "environment"
     PERFORMANCE = "performance"
     RESOURCES = "resources"
+
+
+class MetricContributionType(Enum):
+    """How a configured metric_contribution entry should be applied."""
+
+    PREDEFINED = "predefined"
 
 
 # =============================================================================

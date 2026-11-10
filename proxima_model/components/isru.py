@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Dict, List, Tuple
 from mesa import Agent
+from proxima_model.world_system.world_system_defs import ResourceType
 
 logger = logging.getLogger(__name__)
 
@@ -168,10 +169,10 @@ class ISRUAgent(Agent):
         """Generate output based on current extraction mode."""
         if self.operational_mode == ISRUMode.ICE_EXTRACTION:
             output = self.config.ice_extraction_output_kg * self.config.efficiency
-            return {"H2O_kg": output}
+            return {ResourceType.WATER.value: output}
         elif self.operational_mode == ISRUMode.REGOLITH_EXTRACTION:
             output = self.config.regolith_extraction_output_kg * self.config.efficiency
-            return {"FeTiO3_kg": output}
+            return {ResourceType.REGOLITH.value: output}
         return {}
 
     def _perform_he3_generation(self) -> Tuple[Dict[str, float], Dict[str, float], float]:
@@ -187,7 +188,7 @@ class ISRUAgent(Agent):
         he3_output = throughput_kg * helium_concentration_ppb * 1e-9 * self.config.efficiency
 
         return (
-            {"He3_kg": he3_output},  # Generated resources
+            {ResourceType.HE3.value: he3_output},  # Generated resources
             {},  # Consumed resources
             self.config.he3_extraction_power_kWh,  # Power consumed
         )
