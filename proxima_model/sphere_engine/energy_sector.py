@@ -144,16 +144,18 @@ class EnergySector:
         Returns:
             Dictionary of sector names to allocated power amounts.
         """
-        # Generate power based on total demand
-        total_demand = sum(sector_demands.values())
-        available_power = self.step(total_demand)
+        if not sector_demands:
+            return {}
 
-        if not sector_demands or available_power <= 0:
-            return {name: 0.0 for name in sector_demands}
-
-        # Snapshot demands (ensure non-negative)
+        # Snapshot demands (ensure non-negative) before using them for anything,
+        # so the power generated in step() matches the demand actually allocated.
         demands = {name: max(0.0, float(demand)) for name, demand in sector_demands.items()}
         total_demand = sum(demands.values())
+
+        available_power = self.step(total_demand)
+
+        if available_power <= 0:
+            return {name: 0.0 for name in sector_demands}
 
         if total_demand <= 0.0:
             return {name: 0.0 for name in sector_demands}
@@ -164,32 +166,59 @@ class EnergySector:
 
         # Case 2: Scarcity → fair split based on allocation mode
         if self.allocation_mode == AllocationMode.EQUAL:
-            num_sectors = len(sector_demands)
-            per_sector = available_power / num_sectors
-            return {name: min(per_sector, demands[name]) for name in sector_demands}
+            return self._equal_split(demands, available_power)
         else:
             # Proportional by demand (default)
             ratio = available_power / total_demand
             return {name: ratio * demands[name] for name in sector_demands}
+
+    def _equal_split(self, demands: Dict[str, float], available_power: float) -> Dict[str, float]:
+        """Max-min fair split: give every sector an equal share, but once a sector's
+        demand is fully met its unused share is redistributed evenly among the rest,
+        rather than being wasted.
+        """
+        allocation = {name: 0.0 for name in demands}
+        active = {name: demand for name, demand in demands.items() if demand > 0}
+        remaining_power = available_power
+
+        while active and remaining_power > 1e-9:
+            share = remaining_power / len(active)
+            satisfied = [name for name, demand in active.items() if demand <= share]
+
+            if not satisfied:
+                # Nobody's demand fits within an equal share - split what's left evenly.
+                for name in active:
+                    allocation[name] += share
+                remaining_power = 0.0
+                break
+
+            for name in satisfied:
+                allocation[name] += active[name]
+                remaining_power -= active[name]
+                del active[name]
+
+        return allocation
 
     def step(self, power_demand):
         """Single step: process power demand and return what's available."""
         self.state.power_demanded = power_demand
 
         # 1. Calculate total power that could be useful
-        total_storage_capacity = sum(s.available_capacity for s in self.storages)
-        max_useful_power = power_demand + (total_storage_capacity / 0.95)  # Account for charge efficiency
+        total_power_to_fully_charge = sum(
+            s.available_capacity / s.config.charge_efficiency for s in self.storages
+        )
+        max_useful_power = power_demand + total_power_to_fully_charge
 
         # 2. Generate power based on actual need (demand + storage capacity)
         total_generated = 0
         remaining_useful_power = max_useful_power
 
         for gen in self.generators:
+            if remaining_useful_power <= 0:
+                break
             generated = gen.generate(remaining_useful_power)
             total_generated += generated
             remaining_useful_power -= generated
-            if remaining_useful_power <= 0:
-                break
 
         # 3. Try to meet demand with generation first
         power_from_generation = min(total_generated, power_demand)
@@ -214,7 +243,9 @@ class EnergySector:
         if excess_power > 0:
             remaining_excess = excess_power
             for storage in self.storages:
-                if remaining_excess <= 0 or storage.available_capacity <= 0:
+                if remaining_excess <= 0:
+                    break
+                if storage.available_capacity <= 0:
                     continue
 
                 power_to_charge = min(remaining_excess, storage.available_capacity / storage.config.charge_efficiency)
