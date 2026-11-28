@@ -34,7 +34,7 @@ class ScienceSectorConfig:
     current_growth_rate: float = 0.0  # Growth rate r in S(t) = S_0 * 2^(r*t)
     S_0 = 0.0  # Science production rate at the start of the growth duration window
     rovers_in_pipeline = 0
-    expected_loasses = 0
+    expected_losses = 0
     total_science_cumulative: float = 0.0
     operational_rovers: int = 0
     total_rovers: int = 0
@@ -104,7 +104,7 @@ class ScienceSector:
     def _create_rover(self, rover_config: dict, *, increment_total: bool = True):
         """Create a single science rover."""
 
-        unique_id = f"science_rover_{self._config.total_rovers}"
+        unique_id = f"science_rover_{len(self.science_rovers)}"
         rover = ScienceRover(unique_id, self.model, rover_config)
         self.science_rovers.append(rover)
         if increment_total:
@@ -294,7 +294,7 @@ class ScienceSector:
             R_req = 0
 
         # Step 4: Forecast available rovers R_fore = Total Rovers - Losses + pipeline
-        R_fore = self._config.total_rovers - self._config.expected_loasses + self._config.rovers_in_pipeline
+        R_fore = self._config.total_rovers - self._config.expected_losses + self._config.rovers_in_pipeline
         R_fore = max(0, R_fore)
 
         # Step 5: Calculate order quantity q(t) = max(0, ceil((1+β)*R_req) - R_fore)
@@ -344,6 +344,32 @@ class ScienceSector:
                     shell_quantity=1,
                 )
 
+    def _fair_share(self, demands: Dict[Any, float], available_power: float) -> Dict[Any, float]:
+        """Max-min fair split: give every demanding rover an equal share of available
+        power, but once a rover's demand is fully met its unused share is
+        redistributed evenly among the rest, rather than being wasted.
+        """
+        allocation = {}
+        active = {key: demand for key, demand in demands.items() if demand > 0}
+        remaining_power = max(0.0, available_power)
+
+        while active and remaining_power > 1e-9:
+            share = remaining_power / len(active)
+            satisfied = [key for key, demand in active.items() if demand <= share]
+
+            if not satisfied:
+                for key in active:
+                    allocation[key] = allocation.get(key, 0.0) + share
+                remaining_power = 0.0
+                break
+
+            for key in satisfied:
+                allocation[key] = allocation.get(key, 0.0) + active[key]
+                remaining_power -= active[key]
+                del active[key]
+
+        return allocation
+
     def step(self, available_power: float):
         """
         Execute one simulation step for the science sector.
@@ -352,25 +378,28 @@ class ScienceSector:
 
         self.step_science_generated = 0.0
         total_power_used = 0.0
-        remaining_power = available_power
 
-        # Calculate power per rover (optional: distribute evenly)
-        power_per_rover = remaining_power / len(self.science_rovers) if self.science_rovers else 0.0
-
-        # Update each rover
-        for i, rover in enumerate(self.science_rovers):
-            # Probabilistic throttling: skip rover with probability = throttle_factor
+        # Decide throttling first so a throttled rover never ties up a power share.
+        active_rovers = []
+        for rover in self.science_rovers:
             if random.random() < self._config.throttle_factor:
-                # Rover is throttled - skip its step
-                power_used = 0.0
-                science_generated = 0.0
                 rover.status = RoverStatus.THROTTLED
             else:
-                # Rover operates normally - give it its share of power
-                rover.status = RoverStatus.OPERATIONAL
-                rover_power = min(power_per_rover, remaining_power)
-                power_used, science_generated = rover.step(rover_power)
-                remaining_power = max(0.0, remaining_power - power_used)
+                active_rovers.append(rover)
+
+        # Only rovers that actually need to charge draw power; a fair share split
+        # across just those rovers means a rover with a full battery never ties up
+        # power that a low-battery rover could use instead.
+        demands = {
+            rover: max(0.0, rover.battery_capacity_kWh - rover.current_battery_kWh)
+            for rover in active_rovers
+            if rover.current_battery_kWh < rover.power_usage_kWh_per_step
+        }
+        allocations = self._fair_share(demands, available_power)
+
+        for rover in active_rovers:
+            rover_power = allocations.get(rover, 0.0)
+            power_used, science_generated = rover.step(rover_power)
 
             total_power_used += power_used
             self.step_science_generated += science_generated

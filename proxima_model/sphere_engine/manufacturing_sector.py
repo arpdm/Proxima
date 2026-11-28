@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Dict, List, Tuple, Optional
 from proxima_model.components.isru import ISRUAgent, ISRUMode, ISRUStatus
-from proxima_model.world_system.world_system_defs import EventType
+from proxima_model.world_system.world_system_defs import EventType, MetricContributionType, ResourceType
 
 import random  # Added for probabilistic throttling
 import threading
@@ -38,8 +38,6 @@ class TaskType(Enum):
     HE3 = auto()
     WATER = auto()
     REGOLITH = auto()
-    METAL = auto()
-    ELECTROLYSIS = auto()
 
 
 class SectorState(Enum):
@@ -70,6 +68,7 @@ class TaskDefinition:
 
     task_type: TaskType
     primary_output: str = ""
+    isru_mode: Optional[ISRUMode] = None
 
 
 @dataclass
@@ -116,18 +115,17 @@ class ManufacturingSector:
     """Manages ISRU operations, resource stocks, and manufacturing processes."""
 
     # Default task definitions for easy expansion
-    # TODO: The stocks need to be defined in world system defs since its used by different sectors
     DEFAULT_TASKS = {
-        TaskType.HE3: TaskDefinition(TaskType.HE3, "He3_kg"),
-        TaskType.WATER: TaskDefinition(TaskType.WATER, "H2O_kg"),
-        TaskType.REGOLITH: TaskDefinition(TaskType.REGOLITH, "FeTiO3_kg"),
+        TaskType.HE3: TaskDefinition(TaskType.HE3, ResourceType.HE3.value, ISRUMode.HE3_GENERATION),
+        TaskType.WATER: TaskDefinition(TaskType.WATER, ResourceType.WATER.value, ISRUMode.ICE_EXTRACTION),
+        TaskType.REGOLITH: TaskDefinition(TaskType.REGOLITH, ResourceType.REGOLITH.value, ISRUMode.REGOLITH_EXTRACTION),
     }
 
     # Default buffer targets
     DEFAULT_BUFFER_TARGETS = {
-        "He3_kg": BufferTarget(min=20.0, max=300.0),
-        "H2O_kg": BufferTarget(min=2.0, max=10.0),
-        "FeTiO3_kg": BufferTarget(min=20.0, max=100.0),
+        ResourceType.HE3.value: BufferTarget(min=20.0, max=300.0),
+        ResourceType.WATER.value: BufferTarget(min=2.0, max=10.0),
+        ResourceType.REGOLITH.value: BufferTarget(min=20.0, max=100.0),
     }
 
     def __init__(self, model, config, event_bus):
@@ -147,6 +145,8 @@ class ManufacturingSector:
         self.sector_state = SectorState.ACTIVE
         self.robot_throttle = 0.0  # Renamed from extractor_throttle
         self.pending_stock_flows: List[StockFlow] = []
+        self._last_planned_step: Optional[int] = None
+        self._execution_order: List[ISRUAgent] = []
 
         # Metrics tracking
         self._current_metrics = ManufacturingMetrics()
@@ -154,9 +154,9 @@ class ManufacturingSector:
 
         # Initialize resource stocks
         self.stocks: Dict[str, float] = {
-            "H2O_kg": 0.0,
-            "FeTiO3_kg": 0.0,
-            "He3_kg": 0.0,
+            ResourceType.WATER.value: 0.0,
+            ResourceType.REGOLITH.value: 0.0,
+            ResourceType.HE3.value: 0.0,
             **config.get("initial_stocks", {}),
         }
 
@@ -200,9 +200,11 @@ class ManufacturingSector:
         for task_config in config.get("custom_tasks", []):
             try:
                 task_type = TaskType[task_config["name"].upper()]
+                isru_mode_name = task_config.get("isru_mode")
                 custom_tasks[task_type] = TaskDefinition(
                     task_type=task_type,
                     primary_output=task_config.get("primary_output", ""),
+                    isru_mode=ISRUMode[isru_mode_name.upper()] if isru_mode_name else None,
                 )
             except (KeyError, ValueError):
                 continue  # Skip invalid tasks
@@ -233,10 +235,18 @@ class ManufacturingSector:
         """Process buffered resource requests and integrate with stock flows."""
 
         with self._lock:
+            # Requests are only reflected in self.stocks once process_all_stock_flows()
+            # runs later this step, so track a local ledger here - otherwise multiple
+            # requests for the same resource in this pass would each be checked against
+            # the same un-decremented stock and could collectively over-allocate it.
+            available_by_resource: Dict[str, float] = {}
+
             i = 0
             while i < len(self._resource_request_buffer):
                 request = self._resource_request_buffer[i]
-                available_amount = self.stocks.get(request.resource, 0.0)
+                if request.resource not in available_by_resource:
+                    available_by_resource[request.resource] = self.stocks.get(request.resource, 0.0)
+                available_amount = available_by_resource[request.resource]
 
                 if available_amount >= request.amount:
                     # Create a stock flow for the resource allocation
@@ -251,6 +261,7 @@ class ManufacturingSector:
                         f"Queued resource allocation: {request.amount:.2f} kg of {request.resource} to {request.requesting_sector}"
                     )
 
+                    available_by_resource[request.resource] -= request.amount
                     del self._resource_request_buffer[i]
 
                 else:
@@ -321,8 +332,13 @@ class ManufacturingSector:
             self.pending_stock_flows.clear()
             return {"consumed": total_consumed, "generated": total_generated, "allocated": total_allocated}
 
-    def _calculate_task_priorities(self) -> List[TaskType]:
-        """Calculate task priorities based on resource deficiencies."""
+    def _calculate_task_priorities(self) -> List[Tuple[TaskType, float]]:
+        """Calculate task priorities based on resource deficiencies.
+
+        Returns (task, deficiency) pairs sorted by deficiency descending, so
+        callers can both order tasks by urgency and size how many robots each
+        one deserves.
+        """
 
         deficiencies = []
 
@@ -340,32 +356,70 @@ class ManufacturingSector:
             if deficiency > 0:
                 deficiencies.append((task_def.task_type, deficiency))
 
-        # Sort by deficiency (descending)
-        return [task for task, _ in sorted(deficiencies, key=lambda x: -x[1])]
+        return sorted(deficiencies, key=lambda x: -x[1])
 
-    def _assign_agents_to_tasks(self, priority_tasks: List[TaskType]):
-        """Assign ISRU robots to tasks based on priority."""
+    def _allocate_task_slots(self, priority_tasks: List[Tuple[TaskType, float]], robot_count: int) -> Dict[TaskType, int]:
+        """Split available robots across tasks proportionally to deficiency magnitude.
 
-        # Set all robots to inactive first
+        Uses the largest-remainder method so slot counts are whole numbers that
+        sum to exactly robot_count, with any leftover going to the most urgent
+        (highest fractional remainder) tasks first.
+        """
+
+        total_deficiency = sum(deficiency for _, deficiency in priority_tasks)
+        if total_deficiency <= 0 or robot_count <= 0:
+            return {}
+
+        raw_shares = {task: (deficiency / total_deficiency) * robot_count for task, deficiency in priority_tasks}
+        slots = {task: int(share) for task, share in raw_shares.items()}
+
+        remainder = robot_count - sum(slots.values())
+        by_remainder = sorted(raw_shares, key=lambda task: raw_shares[task] - slots[task], reverse=True)
+        for task in by_remainder:
+            if remainder <= 0:
+                break
+            slots[task] += 1
+            remainder -= 1
+
+        return slots
+
+    def _assign_agents_to_tasks(self, priority_tasks: List[Tuple[TaskType, float]]):
+        """Assign ISRU robots to tasks based on priority, slot count, and robot capability."""
+
         for robot in self.isru_robots:
             robot.set_operational_mode("INACTIVE")
 
-        # Assign robots to priority tasks
-        robot_index = 0
-        for task_type in priority_tasks:
-            # Direct mapping from task type to ISRU mode (hardcoded for simplicity)
-            # TODO: This needs to be not hard coded
-            mode_mapping = {
-                TaskType.HE3: "HE3_GENERATION",
-                TaskType.WATER: "ICE_EXTRACTION",
-                TaskType.REGOLITH: "REGOLITH_EXTRACTION",
-            }
+        self._execution_order = list(self.isru_robots)
 
-            # TODO: Fix this to be smart and search for available robot.
-            if task_type in mode_mapping and robot_index < len(self.isru_robots):
-                mode = mode_mapping[task_type]
-                self.isru_robots[robot_index].set_operational_mode(mode)
-                robot_index += 1
+        if not priority_tasks or not self.isru_robots:
+            return
+
+        slots = self._allocate_task_slots(priority_tasks, len(self.isru_robots))
+
+        available_robots = list(self.isru_robots)
+        assigned_robots: List[ISRUAgent] = []
+
+        for task_type, _ in priority_tasks:
+            task_def = self.task_definitions.get(task_type)
+            isru_mode = task_def.isru_mode if task_def else None
+            if isru_mode is None:
+                continue
+
+            remaining_slots = slots.get(task_type, 0)
+            still_available = []
+            for robot in available_robots:
+                if remaining_slots > 0 and isru_mode.value in robot.config.isru_modes:
+                    robot.set_operational_mode(isru_mode.value)
+                    assigned_robots.append(robot)
+                    remaining_slots -= 1
+                else:
+                    still_available.append(robot)
+            available_robots = still_available
+
+        # Run assigned robots in priority order first, so a power shortfall
+        # throttles the least urgent tasks rather than whichever robot happens
+        # to come first in self.isru_robots.
+        self._execution_order = assigned_robots + available_robots
 
     def set_throttle_factor(self, throttle_value: float):
         """Set throttle factor for robot operations (0.0 to 1.0)."""
@@ -429,12 +483,29 @@ class ManufacturingSector:
         except Exception:
             pass
 
+    def _plan_task_assignment(self) -> None:
+        """Assign robots to tasks based on current deficiencies, once per model step.
+
+        world_system.py calls get_power_demand() for every sector before calling any
+        sector's step(), so planning has to happen here rather than in step() -
+        otherwise the demand reported for allocation reflects last step's assignment
+        instead of the one that will actually run this step.
+        """
+        current_step = self.model.steps
+        if self._last_planned_step == current_step:
+            return
+
+        priority_tasks = self._calculate_task_priorities()
+        self._assign_agents_to_tasks(priority_tasks)
+        self._last_planned_step = current_step
+
     def get_power_demand(self) -> float:
         """Calculate total power demand from all ISRU operations."""
 
         if self.sector_state == SectorState.INACTIVE:
             return 0.0
 
+        self._plan_task_assignment()
         return sum(robot.get_power_demand() for robot in self.isru_robots)
 
     def step(self, allocated_power: float) -> float:
@@ -450,14 +521,15 @@ class ManufacturingSector:
             self._set_all_agents_inactive()
             return allocated_power
 
-        # Determine task priorities and assign agents
-        priority_tasks = self._calculate_task_priorities()
-        self._assign_agents_to_tasks(priority_tasks)
+        # Task assignment normally already happened in get_power_demand() this step;
+        # this only does real work if step() is called standalone (e.g. tests).
+        self._plan_task_assignment()
 
         remaining_power = allocated_power
 
-        # Execute ISRU robot operations with probabilistic throttling
-        for robot in self.isru_robots:
+        # Execute ISRU robot operations with probabilistic throttling, in priority
+        # order so a power shortfall throttles the least urgent tasks first.
+        for robot in self._execution_order:
 
             # Probabilistic throttling: skip robot with probability = robot_throttle
             if random.random() < self.robot_throttle:
@@ -519,6 +591,9 @@ class ManufacturingSector:
         """
 
         metric_map = {}
+        if not self._manufacturing_config:
+            return metric_map
+
         contributions_cfg = self._manufacturing_config[0].get("metric_contributions", [])
 
         for contrib in contributions_cfg:
@@ -527,8 +602,7 @@ class ManufacturingSector:
             value = float(contrib.get("contribution_value", 0.0))
             contribution_type = contrib.get("contribution_type")
 
-            # TODO: Add contribution type as an enum to metrics
-            if metric_id and contribution_type == "predefined":
+            if metric_id and contribution_type == MetricContributionType.PREDEFINED.value:
                 operational_count = sum(1 for r in self.isru_robots if r.status == ISRUStatus.OPERATIONAL)
                 # Note: Decay is already scaled by time_scale, contributions use base rates
                 metric_map[metric_id] = operational_count * value
