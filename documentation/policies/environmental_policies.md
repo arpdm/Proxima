@@ -6,6 +6,39 @@ Environmental policies in the Proxima simulation are designed to enforce adaptiv
 
 The primary environmental policy is the **Dust Coverage Throttle Policy**, which dynamically adjusts operational tempo in response to increasing dust levels. This prevents excessive environmental degradation while allowing necessary activities to continue.
 
+### Relationship to `EnvironmentDynamics`
+
+Dust coverage (`IND-DUST-COV`) itself is now governed by `EnvironmentDynamics`
+(`proxima_model/world_system/environment_dynamics.py`), a per-factor balance model
+(currently `DustDynamics`, one instance per environmental metric). Its equation is:
+
+```math
+D_{t+1} = \text{clip}\left[(1 - \lambda - \rho) \cdot D_t + G,\ 0,\ 1\right]
+```
+
+where $\lambda$ is passive decay, $\rho$ is active removal/mitigation (0 until a
+mitigation capability exists), and $G$ is per-step generation from sector
+contributions. With $\rho = 0$, this balance has **no in-target equilibrium** —
+dust either decays toward the floor or saturates toward 1.0 as generation
+accrues, since nothing in the equation pulls it back down once sectors start
+contributing positive dust deltas.
+
+This means the **Dust Coverage Throttle Policy is not what stabilizes dust** —
+it's a *behavioral safety net* layered on top. It cannot change $\lambda$ or
+$\rho$; it only throttles the sectors generating $G$, which slows how fast dust
+approaches 1.0 without ever decaying it back toward the target. Real
+stabilization requires either a nonzero $\rho$ (a future mitigation capability)
+or external generation falling to zero — neither of which this policy provides.
+Until a mitigation capability exists, the throttle only buys time, not
+equilibrium.
+
+This model is wired into `WorldSystem`/`EvaluationEngine` behind a
+`technosphere_enabled` config flag. When `False` (default), dust decay uses the
+legacy flat subtraction (`D - lambda_per_step`, unaffected by this policy
+either way); when `True`, `EnvironmentDynamics` drives the proportional balance
+above. The two are **not numerically equivalent** once dust is nonzero, so the
+flag defaults off to keep existing runs bit-identical.
+
 ## Dust Coverage Throttle Policy
 
 ### Purpose

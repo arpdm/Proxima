@@ -49,6 +49,9 @@ pyyaml = "^6.0.2"
 statsmodels = "^0.14.0"
 python-dotenv = "^1.2.3"
 
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.0.0"
+
 [tool.black]
 line-length = 120
 target-version = ['py39']

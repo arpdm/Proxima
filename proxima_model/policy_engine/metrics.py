@@ -42,6 +42,7 @@ class PerformanceGoal:
     target_value: float
     direction: str = "minimize"
     weight: float = 1.0
+    critical_value: Optional[float] = None
 
     def __post_init__(self):
         """Validate goal configuration."""
@@ -60,6 +61,9 @@ class PerformanceGoal:
             target_value=float(data.get("target_value", 0.0)),
             direction=data.get("direction", "minimize"),
             weight=float(data.get("weight", 1.0)),
+            critical_value=(
+                float(data["critical_value"]) if data.get("critical_value") is not None else None
+            ),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -70,6 +74,7 @@ class PerformanceGoal:
             "target": self.target_value,
             "direction": self.direction,
             "weight": self.weight,
+            "critical_value": self.critical_value,
         }
 
 

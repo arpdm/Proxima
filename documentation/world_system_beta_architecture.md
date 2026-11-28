@@ -133,7 +133,7 @@ Dash-based dashboard that reads simulation logs, flattens sector metrics for plo
 Assembles a complete world system configuration from DB documents by resolving templates and composing per-sector agent configs; also loads goals and computes combined sector priorities for downstream scheduling and power allocation.
 
 ## World System
-Mesa Model orchestrator that initializes sectors, computes goal-weighted allocations, dispatches power/priorities to sectors each step, and aggregates sector metrics into a unified model metrics structure.
+Mesa Model orchestrator that initializes sectors, computes goal-weighted allocations, dispatches power/priorities to sectors each step, and aggregates sector metrics into a unified model metrics structure. Also owns `EnvironmentDynamics` (see [Dynamics](#dynamics) below), constructed behind a `technosphere_enabled` config flag.
 
 ## Proxima Runner
 Simulation loop controller that builds the config, instantiates World System, runs continuous or limited steps, processes DB-driven commands (startup/runtime), and logs sector metrics plus runner state each step.
@@ -176,7 +176,37 @@ For each scenario, the dynamics are assessed against Proxima Model equations wit
 
 ## Dynamics 
 
-TBD - Needs to be added
+### Environment Dynamics
+
+`EnvironmentDynamics` (`proxima_model/world_system/environment_dynamics.py`) is a
+standalone supporting model, orchestrated by `WorldSystem` but independent of
+sector stepping. It holds one small per-factor model per environmental metric
+(e.g. `DustDynamics` for `IND-DUST-COV`) and dispatches `step()`/`values` across
+all of them. Adding a new environmental factor (e.g. thermal) means writing a
+new model class and registering it in `MODEL_TYPES` — no changes to existing
+models, the orchestrator, or callers.
+
+`DustDynamics` implements a linear decay/removal/generation balance:
+
+```math
+D_{t+1} = \text{clip}\left[(1 - \lambda - \rho) \cdot D_t + G,\ 0,\ 1\right]
+```
+
+- $\lambda$ (`decay_rate`): passive per-step decay, sourced from the existing
+  `dust_decay_per_step` config value.
+- $\rho$ (`removal_rate`): active removal/mitigation term; `0.0` until a
+  mitigation capability exists to drive it.
+- $G$ (`generation`): per-step input, supplied from aggregated sector metric
+  contributions already applied by `EvaluationEngine`.
+
+`WorldSystem` constructs an `EnvironmentDynamics` instance only when
+`technosphere_enabled=True` in config; `EvaluationEngine.evaluate()` uses it in
+place of the legacy flat dust-decay subtraction (`D - lambda`) when provided.
+The two paths are **not numerically equivalent** once dust is nonzero — the
+legacy path is a flat subtraction with no equilibrium concept, while this model
+is a proportional balance — so the flag defaults to `False` to keep existing
+runs bit-identical for a fixed seed. See [Environmental Policies](./policies/environmental_policies.md)
+for how the Dust Coverage Throttle Policy relates to this model.
 
 # Policies
 

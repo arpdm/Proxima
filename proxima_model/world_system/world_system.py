@@ -12,6 +12,7 @@ from mesa import Model
 from proxima_model.sphere_engine.sector_factory import SectorFactory
 from proxima_model.policy_engine.policy_engine import PolicyEngine
 from proxima_model.world_system.evaluation_engine import EvaluationEngine
+from proxima_model.world_system.environment_dynamics import EnvironmentDynamics
 from proxima_model.event_engine.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -55,8 +56,26 @@ class WorldSystem(Model):
         self.model_metrics: Dict[str, Any] = {"environment": {"step": 0}}
 
         # Environment dynamics
-        # TODO: Create a class for environment dynamics as they will grow
         self.dust_decay_per_step = float(self.config.get("dust_decay_per_step", 0.0))
+
+        # `technosphere_enabled=False` (default) preserves the exact legacy flat
+        # dust-decay subtraction in EvaluationEngine.evaluate(). When True, the
+        # proportional EnvironmentDynamics balance model (§8.2) is used instead -
+        # these are NOT numerically equivalent once dust accrues, so this is
+        # intentionally opt-in rather than a transparent refactor.
+        self.technosphere_enabled = bool(self.config.get("technosphere_enabled", False))
+        self.environment_dynamics: Optional[EnvironmentDynamics] = None
+        if self.technosphere_enabled:
+            self.environment_dynamics = EnvironmentDynamics.from_config(
+                {
+                    "IND-DUST-COV": {
+                        "type": "dust",
+                        "decay_rate": self.dust_decay_per_step,
+                        "removal_rate": 0.0,
+                        "initial_value": 0.0,
+                    }
+                }
+            )
 
         # Initialize policy engine (uses evaluation engine internally)
         self.policy = PolicyEngine(self)
@@ -118,8 +137,15 @@ class WorldSystem(Model):
         self.model_metrics = {"environment": {"step": self.steps}, **sector_metrics}
 
         # 1. Evaluate metrics using evaluation engine
+        # TODO: dust_decay_per_step is only consumed by the legacy flat-decay
+        # path in EvaluationEngine.evaluate() (used when environment_dynamics
+        # is None, i.e. technosphere_enabled=False). Once the technosphere
+        # model is the default/only path, drop dust_decay_per_step here and
+        # from EvaluationEngine.evaluate()/apply_environment_dynamics() entirely.
         evaluation_result = self.evaluation_engine.evaluate(
-            sector_metrics=sector_metrics, dust_decay_per_step=self.dust_decay_per_step
+            sector_metrics=sector_metrics,
+            dust_decay_per_step=self.dust_decay_per_step,
+            environment_dynamics=self.environment_dynamics,
         )
 
         # Add performance data to model metrics

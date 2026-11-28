@@ -20,6 +20,7 @@ from proxima_model.policy_engine.metrics import (
     MetricStatus,
     PerformanceGoal,
 )
+from proxima_model.world_system.environment_dynamics import EnvironmentDynamics
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,13 @@ class EvaluationEngine:
         """
         Apply per-step environment effects like dust decay.
 
+        Legacy path, kept so `technosphere_enabled=False` reproduces this
+        exact flat-subtraction behavior. Superseded by `apply_environment_dynamics_model`
+        when an `EnvironmentDynamics` instance is supplied - note that model uses
+        proportional decay (`(1-lambda)*D`) per architecture §8.2, which is NOT
+        numerically equivalent to this flat `D - lambda` subtraction for any
+        nonzero D, so the two paths intentionally diverge once dust accrues.
+
         Args:
             dust_decay_per_step: Amount of dust coverage to decay per step
         """
@@ -147,11 +155,30 @@ class EvaluationEngine:
             logger.debug(f"🌪️ DUST DECAY: {current_dust:.4f} - {dust_decay_per_step:.4f} = {new_dust:.4f}")
             self.set_performance_metric("IND-DUST-COV", new_dust)
 
+    def apply_environment_dynamics_model(self, environment_dynamics: EnvironmentDynamics) -> None:
+        """
+        Apply per-step environment effects using an EnvironmentDynamics orchestrator.
+
+        Syncs each model's state from the current performance metrics (sector
+        contributions for this step are already applied by this point), steps
+        every model with zero generation (contributions are the generation term
+        and were already added above), and writes the results back.
+
+        Args:
+            environment_dynamics: Orchestrator owning one model per metric_id.
+        """
+        current_values = {metric_id: self.get_performance_metric(metric_id) for metric_id in environment_dynamics.values}
+        environment_dynamics.set_values(current_values)
+        updated_values = environment_dynamics.step()
+        for metric_id, value in updated_values.items():
+            self.set_performance_metric(metric_id, value)
+
     def calculate_score(self, metric_id: str) -> Optional[float]:
         """
         Calculate normalized score for a metric (0.0 to 1.0).
 
-        Uses the actual PerformanceGoal attributes (target_value only).
+        Uses PerformanceGoal.target_value, and PerformanceGoal.critical_value
+        as the zero-score baseline when set.
 
         Args:
             metric_id: ID of the metric to score
@@ -171,9 +198,15 @@ class EvaluationEngine:
             if current <= target:
                 return 1.0
             else:
-                # Score decreases as we go above target
-                # Assume baseline is 2x the target for normalization
-                baseline = target * 2.0 if target > 0 else 1.0
+                # Score decreases as we go above target, down to 0.0 at the
+                # critical value when the goal defines one; otherwise fall back
+                # to the previous 2x-target normalization baseline.
+                if goal.critical_value is not None:
+                    baseline = goal.critical_value
+                else:
+                    baseline = target * 2.0 if target > 0 else 1.0
+                if baseline <= target:
+                    return 0.0
                 if current >= baseline:
                     return 0.0
                 else:
@@ -261,13 +294,22 @@ class EvaluationEngine:
         # Build scores for each metric
         return {metric_id: self.build_metric_score(metric_id) for metric_id in ids_to_process}
 
-    def evaluate(self, sector_metrics: Dict[str, Dict[str, Any]], dust_decay_per_step: float = 0.0) -> EvaluationResult:
+    def evaluate(
+        self,
+        sector_metrics: Dict[str, Dict[str, Any]],
+        dust_decay_per_step: float = 0.0,
+        environment_dynamics: Optional[EnvironmentDynamics] = None,
+    ) -> EvaluationResult:
         """
         Perform complete evaluation for a simulation step.
 
         Args:
             sector_metrics: Dictionary of sector_name -> sector metrics
-            dust_decay_per_step: Environment dust decay rate
+            dust_decay_per_step: Environment dust decay rate (legacy path, used
+                when environment_dynamics is None)
+            environment_dynamics: Optional EnvironmentDynamics orchestrator. When
+                provided, this replaces the legacy flat dust-decay subtraction
+                with the proportional balance model (architecture §8.2).
 
         Returns:
             EvaluationResult containing metrics, scores, and contributions
@@ -276,7 +318,10 @@ class EvaluationEngine:
         aggregated_contrib = self.apply_metric_contributions(sector_metrics)
 
         # Apply environment dynamics
-        self.apply_environment_dynamics(dust_decay_per_step)
+        if environment_dynamics is not None:
+            self.apply_environment_dynamics_model(environment_dynamics)
+        else:
+            self.apply_environment_dynamics(dust_decay_per_step)
 
         # Build comprehensive score report
         scores = self.build_all_scores()
