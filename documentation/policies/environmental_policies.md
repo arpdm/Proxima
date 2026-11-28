@@ -1,4 +1,3 @@
-<!-- filepath: /Users/alexwright/Projects/Proxima/documentation/environmental_policies.md -->
 # Environmental Policies
 
 ## Overview

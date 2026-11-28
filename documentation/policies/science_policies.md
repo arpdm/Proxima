@@ -281,6 +281,8 @@ This separation keeps policy logic (decision-making) distinct from execution (se
 - **Differentiated thresholds:** Different sectors have different "healthy" utilization targets
 - **Root cause investigation:** Log why rovers are idle (power deficit? resource bottleneck? failures?)
 - **Cost of idle capacity:** Factor maintenance cost of inactive rovers into growth rate decisions
+- **Wire up `rovers_needed_for_growth`:** `ScienceGrowthUtilizationPolicy.apply()` reads `metrics.get("rovers_needed_for_growth", 0)`, but `ScienceSector.get_metrics()` never populates that key — `_apply_growth_algorithm`'s `R_req` is computed and logged but not exposed through metrics, so the policy's gap diagnostic always reads 0.
+- **`ScienceProductionRate` is dead code:** `PLCY-GROWTH-SCIENCE-RATE` (in `science_policies.py`) is not registered in `PolicyEngine.__init__`; `ScienceGrowthUtilizationPolicy` is the policy actually driving `control_science_growth_rate()`.
 
 ## Future Enhancements (ML/DL)
 

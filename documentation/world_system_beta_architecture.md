@@ -152,7 +152,7 @@ Extensible policy engine that centralizes scoring and applies operational polici
 
 - **Policy Protocol:** Interface for pluggable policies
 - **PolicyEngine:** Central manager for policy registration and application
-- **Built-in Policies:** Pre-configured policies like dust coverage throttling
+- **Built-in Policies:** Currently registered — `DustCoverageThrottlePolicy` (dust-driven throttling of science/manufacturing) and `ScienceGrowthUtilizationPolicy` (utilization-gated rover growth); see [Policy Engine](./policies/policy_engine.md) for the full registry and how to add new policies.
 
 ## Sectors
 

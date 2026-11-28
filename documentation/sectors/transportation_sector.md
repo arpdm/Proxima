@@ -20,7 +20,7 @@ The sector aims to be self-sufficient by producing its own fuel.
 
 **1.1 Power-Gated Operation**
 `FuelGenerator`s don't get to consume power for free — like every other power-consuming sector, `TransportationSector` reports a power demand each step and only produces fuel with whatever power the `EnergySector` actually allocates back to it.
-*   **A. Demand Reporting (`get_power_demand`):** Before allocation, the sector sums each generator's `get_power_demand()` — the configured `power_demand_kWh_per_step`, scaled down if there isn't enough He-3 on hand to run a full step.
+*   **A. Demand Reporting (`get_power_demand`):** Before allocation, the sector walks its generators in order, giving each a share of the sector's current He-3 stock (depleted sequentially as each generator's `he3_kg_per_step` is subtracted) and summing `generator.get_power_demand()` for that share. A generator's own demand is its configured `power_demand_kWh_per_step`, scaled down if the He-3 remaining for it is less than its `he3_kg_per_step` capacity.
 *   **B. Allocation:** `WorldSystem.step()` collects demand from every power-consuming sector, and `EnergySector.allocate_power()` returns each sector's share for the step. This may be less than what was demanded if power is scarce.
 *   **C. Throttled Generation (`_generate_fuel` → `FuelGenerator.step`):** The sector hands its `allocated_power` to its generators one at a time, in order, each drawing from whatever power remains:
     1.  A generator's usable power is `min(allocated_power_remaining, its own power_demand)`.
@@ -40,7 +40,7 @@ flowchart LR
 The sector processes pending transport requests in a Last-In-First-Out (LIFO) order.
 *   **A. Find Available Rocket:** It scans its fleet for a `Rocket` that is currently `is_available`.
 *   **B. Pre-Launch Calculation (`_attempt_launch`):** For an available rocket and a pending request, it performs a critical check:
-    1.  It calculates the total propellant required for a round trip based on the payload mass.
+    1.  It calculates the total propellant required for a round trip based on the payload mass. The request's `payload` is treated as the trip's `return_payload_kg`; `outbound_payload_kg` is currently always `0` (the sector does not yet model cargo carried on the outbound leg), so fuel is computed from whichever single leg actually carries the requested payload.
     2.  It compares the required fuel against its current `rocket_fuel_kg` stock.
 *   **C. Launch or Defer:**
     *   **If fuel is sufficient:** The rocket is launched. The required fuel is deducted from the sector's stock, and the rocket's `commit_round_trip` method is called. The rocket becomes unavailable, and its internal mission timer begins.
@@ -116,6 +116,8 @@ P_{\text{return}} = \text{Payload}_{\text{return\_kg}} \times \text{Usage}_{\tex
 P_{\text{total}} = P_{\text{outbound}} + P_{\text{return}}
 ```
 
+In the current implementation, `_attempt_launch` always passes `0` for `Payload_outbound_kg`, so $P_{\text{outbound}} = 0$ and $P_{\text{total}} = P_{\text{return}}$ for every launch.
+
 ---
 
 ## Configuration Options
@@ -162,6 +164,8 @@ The sector is configured in the `world_system` JSON file, defining its fleet, fu
 }
 ```
 
-## Improvement Areas
+## TODO: Potential Improvements
 
-*  **Implement Queue Prioritization:** The transport queue is processed Last-In-First-Out (LIFO). A more robust system would allow for request prioritization based on urgency or the importance of the payload.
+*   **[ ] Implement Queue Prioritization:** The transport queue is processed Last-In-First-Out (LIFO). A more robust system would allow for request prioritization based on urgency or the importance of the payload.
+*   **[ ] Model Outbound Cargo:** `_attempt_launch` always treats `outbound_payload_kg` as `0`; there's no mechanism yet for a request to carry cargo on the Earth-to-Moon leg, only on whichever single leg `request.payload` applies to.
+*   **[ ] Add Dynamic Fleet Expansion:** The sector should listen for `module_completed` events to dynamically add new rockets and fuel generators to its fleet as they are constructed.

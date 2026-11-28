@@ -86,13 +86,13 @@ class PowerShortageContingencyPolicy:
 
 ### Step 2: Register the New Policy
 
-In `policy_engine.py`, import your new policy class and add an instance of it to the `_policies` list in the `__init__` method.
+In `policy_engine.py`, import your new policy class and add an instance of it to the `_policies` list in the `__init__` method. Currently registered policies are `DustCoverageThrottlePolicy()` and `ScienceGrowthUtilizationPolicy(self.world)` (see `environmental_policies.md` and `science_policies.md`) — note that `ScienceProductionRate` (`PLCY-GROWTH-SCIENCE-RATE`, in `science_policies.py`) exists but is **not** currently registered here; it's dead code unless re-added.
 
 ```python
 # /proxima_model/policy_engine/policy_engine.py
 # ... (existing imports) ...
 from proxima_model.policy_engine.environmental_policies import DustCoverageThrottlePolicy
-from proxima_model.policy_engine.science_policies import ScienceProductionRate
+from proxima_model.policy_engine.science_policies import ScienceGrowthUtilizationPolicy
 from proxima_model.policy_engine.economic_policies import PowerShortageContingencyPolicy # <-- IMPORT
 
 class PolicyEngine:
@@ -100,9 +100,9 @@ class PolicyEngine:
     def __init__(self, world):
         self.world = world
         self._policies: List[Policy] = [
-            DustCoverageThrottlePolicy(), 
-            ScienceProductionRate(),
-            PowerShortageContingencyPolicy() # <-- REGISTER
+            DustCoverageThrottlePolicy(),
+            ScienceGrowthUtilizationPolicy(self.world),
+            PowerShortageContingencyPolicy(), # <-- REGISTER
         ]
     # ... (rest of the class) ...
 ```
