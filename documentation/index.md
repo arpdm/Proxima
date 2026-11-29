@@ -24,6 +24,16 @@ sectors/construction_sector
 
 ```{toctree}
 :maxdepth: 4
+:caption: Spheres
+
+spheres/bottleneck_engine
+spheres/unlock_engine
+spheres/technology_tree
+spheres/technosphere_engine
+```
+
+```{toctree}
+:maxdepth: 4
 :caption: Policies
 policies/policy_engine
 policies/science_policies

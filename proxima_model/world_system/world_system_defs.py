@@ -42,6 +42,11 @@ class EventType(Enum):
     RESOURCE_REQUEST = "resource_request"
     RESOURCE_ALLOCATED = "resource_allocated"
 
+    # Technosphere slow loop (architecture §7)
+    TECHNOLOGY_UNLOCKED = "technology_unlocked"
+    CAPABILITY_CHANGED = "capability_changed"  # reserved for Phase 4, not published yet
+    AGE_TRANSITION = "age_transition"  # reserved for Phase 5, not published yet
+
 
 # =============================================================================
 # SIMULATION CONSTANTS

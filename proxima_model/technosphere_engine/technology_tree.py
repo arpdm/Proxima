@@ -20,6 +20,7 @@ at this phase:
 - effects: declared parameter effects (architecture §7.3); not yet applied
   to any state — `CapabilityEngine` (Phase 4) is what consumes this field.
 """
+#TODO: Move to Actual Mongo DB
 
 from __future__ import annotations
 from typing import Any, Dict, List

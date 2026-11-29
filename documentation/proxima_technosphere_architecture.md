@@ -41,7 +41,7 @@
 
 ---
 
-## 1. Executive summary
+## 1. Executive summary (Ported)
 
 **What this adds.** A *Technosphere layer* that converts research into technologies, technologies into capabilities, and capabilities into policies and agent behavior, all gated by environmental state. This is how World System Beta progresses through its first Age, *Environmental Stability*, with lunar dust as the driving bottleneck.
 
@@ -59,7 +59,7 @@
 
 ---
 
-## 2. Definitions and ontology
+## 2. Definitions and ontology (Ported)
 
 ### 2.1 Technosphere
 
@@ -1194,7 +1194,7 @@ gantt
 
 ---
 
-## 14. References
+## 14. References (Ported)
 
 Sources marked **verified** were opened or their key statements were confirmed in search results while drafting this document. Section 3.3 and Appendix B list items from your notes that I did not verify.
 

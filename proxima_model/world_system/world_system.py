@@ -14,6 +14,10 @@ from proxima_model.policy_engine.policy_engine import PolicyEngine
 from proxima_model.world_system.evaluation_engine import EvaluationEngine
 from proxima_model.world_system.environment_dynamics import EnvironmentDynamics
 from proxima_model.event_engine.event_bus import EventBus
+from proxima_model.technosphere_engine.bottleneck_engine import BottleneckDefinition, BottleneckEngine
+from proxima_model.technosphere_engine.unlock_engine import UnlockEngine
+from proxima_model.technosphere_engine.technosphere_engine import TechnosphereEngine
+from proxima_model.technosphere_engine.technology_tree import TECHNOLOGY_TREE
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +69,9 @@ class WorldSystem(Model):
         # intentionally opt-in rather than a transparent refactor.
         self.technosphere_enabled = bool(self.config.get("technosphere_enabled", False))
         self.environment_dynamics: Optional[EnvironmentDynamics] = None
+        self.technosphere_engine: Optional[TechnosphereEngine] = None
         if self.technosphere_enabled:
+            #TODO: we need to make this dynamic
             self.environment_dynamics = EnvironmentDynamics.from_config(
                 {
                     "IND-DUST-COV": {
@@ -75,6 +81,18 @@ class WorldSystem(Model):
                         "initial_value": 0.0,
                     }
                 }
+            )
+            self.technosphere_period_steps = int(self.config.get("technosphere_period_steps", 24))
+            science_sector = self.sectors.get("science")
+            if science_sector is None:
+                logger.warning("⚠️  No science sector configured; TechnosphereEngine will not gate protected fraction")
+            self.technosphere_engine = TechnosphereEngine(
+                technology_tree=TECHNOLOGY_TREE,
+                bottleneck_engine=BottleneckEngine([BottleneckDefinition(metric_id="IND-DUST-COV")]),
+                unlock_engine=UnlockEngine(),
+                event_bus=self.event_bus,
+                science_sector=science_sector,
+                f_max=float(self.config.get("technosphere_f_max", 0.3)),
             )
 
         # Initialize policy engine (uses evaluation engine internally)
@@ -156,3 +174,8 @@ class WorldSystem(Model):
 
         # 2. Apply policies using the complete evaluation result
         self.policy.apply_policies(evaluation_result)
+
+        # 3. Advance the technosphere slow loop (bottlenecks -> protected fraction -> unlock)
+        if self.technosphere_enabled and self.technosphere_engine is not None:
+            if self.steps % self.technosphere_period_steps == 0:
+                self.technosphere_engine.advance(self.steps, evaluation_result, self.evaluation_engine.get_goal)
