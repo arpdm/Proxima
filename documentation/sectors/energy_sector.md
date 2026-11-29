@@ -1,138 +1,225 @@
 # Energy Sector
 
-**Purpose:** The `EnergySector` serves as the central power authority for the entire simulation. Its sole responsibility is to manage the generation, storage, and distribution of electrical power to meet the aggregate demand from all other sectors.
+The energy sector dispatches generators, charges or discharges storage, and allocates available electrical energy among requesting sectors. Generation serves current demand first; storage covers deficits and absorbs surplus. Allocation is based on reported demand before sector activity.
 
-**Core Components:**
-*   **`EnergySector`:** Owns the fleet of generators and storages directly and performs the per-step power allocation. There is no separate microgrid/manager class — `EnergySector` is the single entry point other sectors call into via `allocate_power()`.
-*   **`PowerGenerator`:** Represents a single power generation unit (e.g., Solar, Nuclear). Each generator has a `power_capacity_step` (scaled by `model.time_scale`), an `efficiency`, and an `availability` factor (e.g., a solar panel's availability might be affected by the lunar day/night cycle).
-*   **`PowerStorage`:** Represents a battery or other storage unit. It has `max_operational_cap_kwh` / `min_operational_cap_kwh` bounds, a current `charge_level`, and separate `charge_efficiency` / `discharge_efficiency` values, simulating real-world energy losses.
-*   **`AllocationMode`:** Enum (`PROPORTIONAL`, `EQUAL`) selecting how scarce power is divided among requesting sectors when total demand exceeds what's available. Set via the `allocation_mode` config key; defaults to `PROPORTIONAL`.
+NASA identifies solar generation, storage, and fission power as complementary approaches to lunar operations, with darkness posing a major storage challenge [1]. Storage in Proxima uses a simplified energy balance with fixed conversion efficiencies and reserve bounds. Reference [2] provides broader battery-modeling context; Proxima does not implement the full NREL model. Neither reference validates the simulation's default capacities, efficiencies, or dispatch assumptions.
 
-## Operational Cycle & Key Algorithms
+## Operating sequence and units
 
-**A. Demand Clamping & Dispatch (`allocate_power`)**
+All quantities exchanged during a step are treated here as **energy in kWh**. For a step lasting $\Delta h$ hours, a constant power of $p$ kW corresponds to:
 
-`allocate_power()` is the entry point called with each sector's raw power demand for the step.
-*   Demands are first clamped to non-negative values, so a caller passing a negative number can't inflate `available_power` or desync `state.power_demanded` from what's actually handed out.
-*   The clamped total demand is passed into `step()`, which generates/discharges power and returns how much is actually available.
-*   If available power covers total demand, every sector gets exactly what it asked for.
-*   Otherwise (scarcity), the shortfall is divided according to `allocation_mode`: `PROPORTIONAL` scales each sector's allocation by its share of total demand; `EQUAL` calls `_equal_split()`.
+$$
+E=p\Delta h.
+$$
 
-**B. Max-Min Fair Share Split (`_equal_split`)**
+Current configuration and reporting labels mix kW and kWh. Generator output is multiplied by the step duration, so interpreting dispatch quantities as instantaneous power would be inconsistent with storage accounting.
 
-Rather than naively dividing `available_power` by the sector count (which wastes power on sectors with little or no demand), `_equal_split()` performs iterative max-min fair-share redistribution:
-*   All sectors with positive demand start in an `active` pool sharing the `remaining_power` equally.
-*   Any sector whose demand is fully covered by its equal share is marked `satisfied`: its full demand is locked into its allocation, that amount is subtracted from `remaining_power`, and it's removed from the pool.
-*   The loop repeats, recomputing the equal share among whoever's left, until either the pool is empty or no one is satisfied at the current share (in which case the remaining power is split evenly across the still-active pool and the loop ends).
-*   This means a sector's leftover unmet share is never stranded — it's redistributed to sectors that can still use more.
-
-**C. Power Need & Generation (`step`)**
-
-*   The sector first computes `max_useful_power`: the current `power_demand` plus the power needed to fully recharge every storage, using each storage's own `charge_efficiency` (not a fixed constant).
-*   Generators are asked to produce up to `max_useful_power`, stopping as soon as the remaining useful power need drops to zero or below (checked *before* each `generate()` call, so no generator is invoked when nothing more is needed).
-*   Freshly generated power is applied to demand first; any shortfall is drawn from storage discharge.
-*   `state.power_supplied` / `state.power_shortage` are set from the result.
-
-**D. Charging Excess Generation (`step`)**
-
-*   Any generation beyond what demand consumed is excess power used to recharge storages in sequence.
-*   The loop `break`s as soon as `remaining_excess <= 0` (rather than `continue`-ing through the remaining storages), and skips (`continue`) any storage already at full capacity.
-
-## Equations
-
-**Variables:**
-*   $P_{\text{demand}}$: The total (clamped, non-negative) power demand for the current step.
-*   $C_{\text{max}, i}$, $C_{\text{current}, i}$: Max and current charge of storage \(i\).
-*   $\eta_{\text{charge}, i}$, $\eta_{\text{discharge}, i}$: The charge/discharge efficiency of storage \(i\).
-*   $P_{\text{gen}}$: Total power generated by all generators in the step.
-*   $P_{\text{supply}}$: The final power supplied to the grid.
-
-**1. Calculate Total Power Need**
-
-```math
-P_{\text{needed\_to\_charge}} = \sum_{i \in \text{storages}} \frac{C_{\text{max}, i} - C_{\text{current}, i}}{\eta_{\text{charge}, i}}
-```
-```math
-P_{\text{useful}} = P_{\text{demand}} + P_{\text{needed\_to\_charge}}
+```mermaid
+flowchart TD
+    A[Receive sector demands] --> B{Any requesting sectors?}
+    B -- No --> C[Return without advancing energy state]
+    B -- Yes --> D[Clamp negative demands to zero]
+    D --> E[Calculate demand plus storage recharge need]
+    E --> F[Dispatch generators in configured order]
+    F --> G{Generation covers demand?}
+    G -- No --> H[Discharge storage in configured order]
+    G -- Yes --> I[Charge storage from surplus generation]
+    H --> J[Calculate supplied energy and shortage]
+    I --> J
+    J --> K{All demand covered?}
+    K -- Yes --> L[Allocate each sector its full demand]
+    K -- No --> M[Apply proportional or max-min fair allocation]
+    L --> N[Record energy and storage metrics]
+    M --> N
 ```
 
-**2. Generate Power**
+An empty demand list skips dispatch and metric updates. A nonempty list whose demands are all zero still permits generation to recharge storage.
 
-Generators produce power up to \(P_{\text{useful}}\), stopping once the remaining useful need is \(\le 0\).
+## Demand preparation and generation
 
-**3. Meet Demand & Calculate Shortfall**
+### Description and logic
 
-```math
-P_{\text{from\_gen}} = \min(P_{\text{demand}}, P_{\text{gen}})
-```
-```math
-\text{Demand}_{\text{remaining}} = P_{\text{demand}} - P_{\text{from\_gen}}
-```
-```math
-P_{\text{from\_storage}} = \text{Storages discharge to meet } \text{Demand}_{\text{remaining}}
-```
-```math
-P_{\text{supply}} = P_{\text{from\_gen}} + P_{\text{from\_storage}}
-```
-```math
-P_{\text{shortage}} = \max(0, P_{\text{demand}} - P_{\text{supply}})
-```
+Clamp each sector's demand to zero or above. Calculate useful generation as total demand plus the input energy needed to fill every storage unit, accounting for each unit's charging efficiency. Dispatch generators sequentially until that need is covered or the fleet is exhausted.
 
-**4. Charge Storage With Excess**
+Generator type labels distinguish solar and nuclear units, but both use the same output equation. Availability is a static multiplier; there is no automatic illumination cycle, fuel depletion, minimum operating output, or ramping constraint.
 
-```math
-P_{\text{excess}} = \max(0, P_{\text{gen}} - P_{\text{demand}})
-```
-```math
-\text{Storages use } P_{\text{excess}} \text{ to charge, accounting for } \eta_{\text{charge}}, \text{ until } P_{\text{excess}} \text{ is exhausted.}
-```
+### Math
 
-**5. Max-Min Fair Share (EQUAL allocation mode)**
+For raw sector demand $d_s$, stored energy $C_i$, storage ceiling $C_{\max,i}$, and charging efficiency $\eta_{c,i}$:
 
-For the active (unsatisfied) sector pool $A$ sharing $P_{\text{remaining}}$:
+$$
+D_s=\max(0,d_s),\qquad D=\sum_sD_s,
+$$
 
-```math
-\text{share} = \frac{P_{\text{remaining}}}{|A|}
-```
+$$
+U=D+\sum_i\frac{C_{\max,i}-C_i}{\eta_{c,i}}.
+$$
 
-Sectors with $\text{Demand}_{\text{sector}} \le \text{share}$ are satisfied — their full demand is allocated and they leave $A$ — and the process repeats on the remainder of $A$ with the recomputed $P_{\text{remaining}}$, until $A$ is empty or no sector qualifies at the current share.
+For generator $j$, with rated power $p_j$, efficiency $\eta_j$, and availability $a_j$:
 
-## Configuration Options
+$$
+\overline{G}_j=p_j\Delta h\,\eta_j a_j,
+\qquad
+G_j=\min\left(\overline{G}_j,\max\left(0,U-\sum_{k<j}G_k\right)\right),
+\qquad G=\sum_jG_j.
+$$
 
-The `EnergySector` is built from an `energy` component list in the `world_system` JSON, which the `EnergySectorBuilder` splits into `generators` and `storages`:
+The recharge calculation assumes valid storage states at or below their ceilings. Unused generating capacity is not produced.
 
-```json
-{
-  "sector_name": "energy",
-  "allocation_mode": "proportional",
-  "generators": [
-    {
-      "subtype": "solar",
-      "config": {
-        "power_capacity_kwh": 100,
-        "efficiency": 0.8,
-        "availability": 0.5
-      },
-      "quantity": 10
-    }
-  ],
-  "storages": [
-    {
-      "subtype": "Li_Battery",
-      "config": {
-        "min_operational_cap_kwh": 3,
-        "max_operational_cap_kwh": 100,
-        "initial_charge_kwh": 20,
-        "charge_efficiency": 0.95,
-        "discharge_efficiency": 0.98
-      },
-      "quantity": 5
-    }
-  ]
-}
-```
+### Configuration
 
-## TODO: Potential Improvements
+| Setting | Default | Constraint or meaning |
+|---|---|---|
+| Generator fleet | Empty unless configured | Each entry defaults to one unit |
+| Generator type | Solar | Solar and nuclear labels are supported |
+| Rated power $p_j$ | 10 | Nonnegative; interpreted as kW before step scaling |
+| Efficiency $\eta_j$ | 1.0 | $0<\eta_j\leq1$ |
+| Availability $a_j$ | 1.0 | $0\leq a_j\leq1$ |
+| Dispatch priority | Configured fleet order | No cost or emissions optimization |
 
-*   **[ ] Generator Availability Modeling:** `availability` is a static config value rather than something that varies with simulation time (e.g., actual lunar day/night cycle), so solar generators don't currently lose output at "night" on their own.
-*   **[ ] Equal-Split Tie-Breaking:** When `_equal_split()` hits the "nobody fits in an equal share" branch, the remaining power is split evenly regardless of relative demand size; a partial-proportional fallback could be considered if this mode needs fairness in that edge case too.
+## Storage discharge and charging
+
+### Description and logic
+
+When generation is insufficient, discharge storage units sequentially without drawing below their reserve floors. If generation exceeds demand, charge units sequentially without exceeding their ceilings. Charge and discharge conversion losses are separate. The aggregate dispatch does not charge and discharge storage in the same step.
+
+There are no separate charge or discharge power limits, self-discharge, thermal constraints, or aging effects. A unit can supply all usable stored energy in one step if demand requires it.
+
+### Math
+
+Generation directly serving demand and the initial deficit are:
+
+$$
+G_D=\min(G,D),\qquad R_1=D-G_D.
+$$
+
+For storage unit $i$, with reserve floor $C_{\min,i}$ and discharge efficiency $\eta_{d,i}$:
+
+$$
+W_i=\min\left(\frac{R_i}{\eta_{d,i}},\max(0,C_i-C_{\min,i})\right),
+$$
+
+$$
+B_i=\eta_{d,i}W_i,\qquad C_i^{+}=C_i-W_i,
+\qquad R_{i+1}=R_i-B_i.
+$$
+
+Here $W_i$ is energy withdrawn from storage and $B_i$ is energy delivered to demand. For charging, start with surplus $X_1=\max(0,G-D)$:
+
+$$
+Q_i=\min\left(X_i,\frac{C_{\max,i}-C_i}{\eta_{c,i}}\right),
+\qquad C_i^{+}=C_i+\eta_{c,i}Q_i,
+\qquad X_{i+1}=X_i-Q_i.
+$$
+
+Here $Q_i$ is input energy consumed while charging. For energy charged and subsequently discharged without other losses, the round-trip efficiency is:
+
+$$
+\eta_{\mathrm{round\ trip},i}=\eta_{c,i}\eta_{d,i}.
+$$
+
+### Configuration
+
+| Setting | Default before current step scaling | Constraint |
+|---|---|---|
+| Storage fleet | Empty unless configured | Each entry defaults to one unit |
+| Storage type | Lithium battery | Only modeled storage type |
+| Energy ceiling | 100 kWh | Nonnegative |
+| Reserve floor | 0 kWh | Between zero and ceiling |
+| Initial energy | 0 kWh | Use a value between reserve floor and ceiling |
+| Charge efficiency | 0.95 | $0<\eta_c\leq1$ |
+| Discharge efficiency | 0.98 | $0<\eta_d\leq1$ |
+| Charge and discharge priority | Configured fleet order | Earlier units are used first |
+
+The default conversion efficiencies give a round-trip efficiency of $0.931$, or 93.1%, under this simplified model.
+
+**Current scaling limitation:** the numerical step-duration multiplier is applied to the storage ceiling, reserve floor, and initial charge as well as generator output. Physical battery energy capacity should not change with simulation step length. Consequently, changing the step duration currently changes modeled storage size; the table values equal modeled kWh values only at a one-hour step. Initial charge is not automatically validated or clamped to its bounds.
+
+## Supply and sector allocation
+
+### Description and logic
+
+Combine generation used directly with storage discharge. If this covers all demand, allocate each sector exactly its request. Otherwise use the configured allocation rule. Zero-demand sectors receive zero.
+
+Proportional allocation gives every sector the same fraction of its requested energy. Max-min fair allocation gives equal absolute shares, fully satisfies smaller requests, and redistributes their unused shares among larger requests. Neither rule assigns critical-service priorities.
+
+### Math
+
+Total supplied energy $A$ and unmet demand $L$ are:
+
+$$
+A=G_D+\sum_iB_i,\qquad L=\max(0,D-A).
+$$
+
+For proportional allocation, when $D>0$:
+
+$$
+A_s=D_s\min\left(1,\frac{A}{D}\right).
+$$
+
+For max-min fair allocation:
+
+$$
+A_s=\min(D_s,\alpha),
+\qquad \sum_s\min(D_s,\alpha)=\min(A,D).
+$$
+
+The common share $\alpha$ is found by repeatedly satisfying demands below the current equal share and redistributing the remainder. In exact arithmetic, both rules satisfy:
+
+$$
+0\leq A_s\leq D_s,\qquad \sum_sA_s=\min(A,D).
+$$
+
+The current equal-share calculation stops when remaining energy is at most $10^{-9}$ in dispatch units, so a negligible residual can remain unallocated.
+
+### Configuration and example
+
+Allocation defaults to proportional; the alternative is equal sharing with max-min redistribution. Unknown allocation modes are rejected. There are no sector weights or minimum guaranteed allocations.
+
+For demands of 10, 30, and 60 kWh and available supply of 60 kWh:
+
+| Rule | Sector 1 | Sector 2 | Sector 3 |
+|---|---:|---:|---:|
+| Proportional | 6 kWh | 18 kWh | 36 kWh |
+| Max-min fair | 10 kWh | 25 kWh | 25 kWh |
+
+Allocation is a dispatch commitment, not a measurement of final consumption. Sectors can use less than allocated; the energy sector does not recover or redistribute that unused allocation after activity.
+
+## Storage summaries and restoration
+
+### Description and logic
+
+Report supplied energy, requested energy, shortage, total stored energy, total storage ceiling, aggregate state of charge, and component counts. State of charge includes protected reserves; it is not the fraction available for discharge.
+
+### Math
+
+$$
+C_{\mathrm{total}}=\sum_iC_i,
+\qquad C_{\mathrm{capacity}}=\sum_iC_{\max,i},
+$$
+
+$$
+\mathrm{SOC}=\begin{cases}
+C_{\mathrm{total}}/C_{\mathrm{capacity}},&C_{\mathrm{capacity}}>0,\\
+0,&C_{\mathrm{capacity}}=0.
+\end{cases}
+$$
+
+Aggregate energy deliverable above reserve floors is analytically:
+
+$$
+B_{\mathrm{available}}=\sum_i\eta_{d,i}\max(0,C_i-C_{\min,i}).
+$$
+
+This last quantity explains usable reserve; it is not a separate current summary metric.
+
+### Configuration and restoration limits
+
+A saved state can restore summary values and increase component counts to saved totals, using the first configured unit of each type for additional components. This requires a configuration of that type; smaller saved counts do not remove configured units.
+
+Individual battery charge is initialized from component configuration, not reconstructed from the saved aggregate charge. After the next dispatch, storage summaries are recalculated from those component states and can differ from the restored totals. Summary restoration therefore does not reproduce the previous battery state exactly. Component fleets also do not automatically expand in response to construction completions.
+
+## References
+
+1. NASA (2020). [NASA Seeks Ideas from the Public for Powering Exploration on the Moon](https://www.nasa.gov/centers-and-facilities/marshall/nasa-seeks-ideas-from-the-public-for-powering-exploration-on-the-moon/). Lunar-night energy challenges and research into solar, fission, and storage technologies.
+2. DiOrio, N., et al. (2015). [Technoeconomic Modeling of Battery Energy Storage in SAM](https://www.nrel.gov/docs/fy15osti/64641.pdf). NREL/TP-6A20-64641. Battery modeling and conversion-efficiency treatment; the simulation uses a simplified energy balance rather than the report's full battery model.

@@ -1113,7 +1113,7 @@ There is no "control Moon" and no lunar dust-deposition history for a settled ba
 
 | ID | Decision | Options | Recommendation |
 |---|---|---|---|
-| D1 | Science unlock semantics | Threshold with decay, or consumptive cost | **Threshold with per-domain decay** for knowledge. Use consumptive costs only for physical components (mass, power, time). Note this changes how your note's `cost_science` should be read |
+| D1 | Science unlock semantics | Threshold with decay, or consumptive cost | **Threshold with per-domain decay** for knowledge. Use consumptive costs only for physical components (mass, power, time). Note this changes how your note's `cost_science` should be read. **Confirmed** during Phase 2 scoping; implemented as `ScienceLedger` in Increment 2 (§12.4) |
 | D2 | Definition of the dust state *D* | One aggregate index, or per-asset-class coverage | **Per-asset-class** (arrays, radiators, habitat seals) with an aggregate for goals. It makes ρ physically meaningful |
 | D3 | Slow-loop period *N* | Every step, daily, per lunar cycle | Start near one Earth day of simulated time; make it configurable |
 | D4 | Age transition control | Automatic, or operator-approved | Automatic with notification and operator veto |
@@ -1122,7 +1122,40 @@ There is no "control Moon" and no lunar dust-deposition history for a settled ba
 | D7 | Unlocks per evaluation | One, or many | **One**, for identifiability (§7.2) |
 | D8 | Policy authoring | Hand-authored first, or RL-distilled | Hand-authored first. Distilled policies enter as `advisory` |
 | D9 | Metric ID scheme | Extend `IND-*` or add prefixes | Your call; Appendix A.3 proposes a scheme |
-| D10 | Protected fraction *f* | Fixed or computed from §8.1 | Compute from the formula, with a configured minimum |
+| D10 | Protected fraction *f* | Fixed or computed from §8.1 | Compute from the formula, with a configured minimum. **Confirmed** during Phase 2 scoping; `set_protected_fraction()` mechanism implemented in Increment 2 (§12.4), the computing caller is deferred to Phase 3's `BottleneckEngine` |
+
+### 12.4 D1/D10 rationale: why domains, decay, and a protected fraction
+
+D1 and D10 were confirmed with the user before Phase 2 (Increment 2) was scoped,
+per the requirement above that they be revisited explicitly. The reasoning below
+is what justifies the recommendation, not just the choice:
+
+- **Why per-domain, not one scalar `S`.** §7.2's unlock evaluation (check 6)
+  tests science availability per technology, and different technologies draw on
+  different bodies of knowledge — `science: <domain> short by <x>`. A single
+  cumulative score can't express "fusion is blocked but dust mitigation is
+  fine." Domains are also what §7.1's directed allocation `π_d` reallocates
+  across once `BottleneckEngine` exists (Phase 3) — the domain split has to
+  exist before that reallocation is meaningful.
+- **Why decay, not pure accumulation.** §8.1's fixed point
+  `S_d^* = η_d π_d r^{eff}_t / δ_d` only exists because of `δ_d`. Without decay,
+  `S_d` is monotonically non-decreasing and every unlock threshold is reached
+  eventually no matter how hard the dust throttle bites — the research-poverty
+  trap (loop R1, §5.5) would be vacuous. Decay is what makes the trap real: once
+  the effective throttle crosses the critical value `Θ = 1 - δS_u/(ηπr)`, the
+  ledger decays toward a fixed point *below* the unlock threshold `S_u`, and the
+  technology becomes permanently unreachable without intervention.
+- **Why a protected fraction, and why computed rather than fixed.** The
+  protected fraction `f` is the intervention that breaks the trap: rovers
+  exempted from the throttle draw keep producing science even while the sector
+  is throttled, raising `r^{eff} = r(1 - θ(1-f))` and therefore the fixed point.
+  §8.1 derives the exact floor needed to keep `S_d^*` at or above `S_u` once
+  throttle reaches its maximum: `f > 1 - Θ/θ_max`. A fixed constant can't track
+  this — the required `f` depends on `θ_max`, `δ_d`, and `S_u`, which vary per
+  domain and scenario. Increment 2 builds the mechanism
+  (`ScienceSector.set_protected_fraction`) that this formula drives; the caller
+  that evaluates the formula from live bottleneck severity is `BottleneckEngine`
+  (Phase 3), per `documentation/technosphere_implementation_plan_increment_2.md`.
 
 ---
 

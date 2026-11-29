@@ -1,171 +1,212 @@
 # Transportation Sector
 
-**Purpose:** The `TransportationSector` is the logistics backbone of the simulation, managing the entire lifecycle of interplanetary transport. It orchestrates a fleet of reusable rockets, handles the production of rocket fuel from local resources (Helium-3), and processes transport requests to move equipment and materials between Earth and the Moon.
+Transportation manages reusable rocket missions, local propellant stock, and helium-3 requests for fuel production. Each transport request represents a collection mission: the rocket travels from the requested origin to the destination empty, loads the requested cargo, and delivers it to the requesting sector on return.
 
-**Core Components:**
-*   **`Rocket`:** A reusable agent capable of round-trip missions. Each rocket has a specific payload capacity and fuel efficiency. Its internal state machine manages its availability and mission progress (outbound flight, loading on the Moon, inbound flight).
-*   **`FuelGenerator`:** An agent that converts Helium-3 (`He3_kg`) into rocket propellant. The He-3 thermal energy determines propellant output; the generator's grid demand is configured separately.
-*   **`TransportRequest`:** A data object representing a single logistics mission, detailing the payload, origin, destination, and requesting sector.
+The model uses simplified payload-based fuel demand and constant-speed travel. NASA's ideal rocket equation instead relates velocity change to exhaust performance and vehicle mass ratio [1]; Proxima does not implement that equation or orbital trajectories. Research on lunar propellant production includes material extraction, purification, and electrolysis [2]. Proxima's helium-3-to-propellant rule is an assumed energy conversion, not that production process or a validated fuel-manufacturing design.
 
----
+## Operating sequence
 
-## Operational Cycle & Key Algorithms
+Each sector update checks helium-3 replenishment, produces fuel using allocated grid energy, attempts launches, and advances all rocket missions. Fuel produced this step can support an immediate launch. Newly launched rockets also advance their first mission timer during that step. Missions already in flight continue even if fuel generators receive no grid energy.
 
-The sector's operation is a continuous loop of fuel production, request processing, and mission management.
-
-**1. Fuel Production Pipeline**
-The sector aims to be self-sufficient by producing its own fuel.
-*   **A. Proactive He-3 Request (`_request_resources_for_fuel`):** If the sector's internal stock of rocket fuel and He-3 fall below configured minimums, it automatically publishes a `resource_request` to the event bus to acquire more He-3. This ensures a steady supply of raw material for fuel generation.
-*   **B. Fuel Generation (`_generate_fuel`):** In every step, the sector tasks its `FuelGenerator`s to convert available He-3 into rocket fuel, which is added to its `rocket_fuel_kg` stock. Each generator's output is gated by the grid power it's actually allocated for the step (see **Power-Gated Operation** below).
-
-**1.1 Power-Gated Operation**
-`FuelGenerator`s don't get to consume power for free — like every other power-consuming sector, `TransportationSector` reports a power demand each step and only produces fuel with whatever power the `EnergySector` actually allocates back to it.
-*   **A. Demand Reporting (`get_power_demand`):** Before allocation, the sector walks its generators in order, giving each a share of the sector's current He-3 stock (depleted sequentially as each generator's `he3_kg_per_step` is subtracted) and summing `generator.get_power_demand()` for that share. A generator's own demand is its configured `power_demand_kWh_per_step`, scaled down if the He-3 remaining for it is less than its `he3_kg_per_step` capacity.
-*   **B. Allocation:** `WorldSystem.step()` collects demand from every power-consuming sector, and `EnergySector.allocate_power()` returns each sector's share for the step. This may be less than what was demanded if power is scarce.
-*   **C. Throttled Generation (`_generate_fuel` → `FuelGenerator.step`):** The sector hands its `allocated_power` to its generators one at a time, in order, each drawing from whatever power remains:
-    1.  A generator's usable power is `min(allocated_power_remaining, its own power_demand)`.
-    2.  If usable power is less than its demand, the generator is `is_throttled` and scales down He-3 consumption and propellant output by the same fraction (`power_fraction = usable_power / power_demand`).
-    3.  If usable power is `0`, the generator produces nothing this step (`is_operational = False`).
-    4.  Remaining power after each generator feeds into the next, so a shortfall only throttles generators once earlier ones have taken their share.
-*   **D. Metrics:** The sector tracks `power_demand_step`, `power_consumed_step`, and `fuel_generators_throttled_this_step` each step for visibility into how much of its demand was actually met.
-
-```{mermaid}
-flowchart LR
-    A["Report power demand<br/>(get_power_demand)"] --> B["EnergySector allocates power<br/>(allocate_power)"]
-    B --> C["Generators consume allocated power<br/>(_generate_fuel)"]
-    C --> D["Fuel produced, throttled if<br/>power fell short of demand"]
+```mermaid
+flowchart TD
+    A[Check helium-3 and fuel stocks] --> B[Request helium-3 if both are low and no request is pending]
+    B --> C[Produce propellant using available helium-3 and grid energy]
+    C --> D[Visit transport requests newest first]
+    D --> E{Available rocket and feasible fueled mission?}
+    E -- Yes --> F[Deduct fuel; launch; remove request from queue]
+    E -- No --> G[Keep request queued]
+    F --> H[Advance all mission timers]
+    G --> H
+    H --> I[Outbound arrival: enter loading]
+    I --> J[Loading complete: begin return]
+    J --> K[Return arrival: deliver cargo and release rocket]
 ```
 
-**2. Launch Processing (`_process_transport_queue`)**
-The sector processes pending transport requests in a Last-In-First-Out (LIFO) order.
-*   **A. Find Available Rocket:** It scans its fleet for a `Rocket` that is currently `is_available`.
-*   **B. Pre-Launch Calculation (`_attempt_launch`):** For an available rocket and a pending request, it performs a critical check:
-    1.  It calculates the total propellant required for a round trip based on the payload mass. The request's `payload` is treated as the trip's `return_payload_kg`; `outbound_payload_kg` is currently always `0` (the sector does not yet model cargo carried on the outbound leg), so fuel is computed from whichever single leg actually carries the requested payload.
-    2.  It compares the required fuel against its current `rocket_fuel_kg` stock.
-*   **C. Launch or Defer:**
-    *   **If fuel is sufficient:** The rocket is launched. The required fuel is deducted from the sector's stock, and the rocket's `commit_round_trip` method is called. The rocket becomes unavailable, and its internal mission timer begins.
-    *   **If fuel is insufficient:** The launch is deferred. The request remains in the queue, and the sector will attempt to launch it again in a future step once more fuel has been generated.
+The mission transitions shown after timer advancement occur over successive updates, not all in one step.
 
-**3. Mission Progression (`_step_all_rockets`)**
-In every simulation step, the sector calls the `step()` method on every rocket in its fleet.
-*   This advances the internal state machine of any rocket currently on a mission.
-*   When a rocket arrives at its destination (either the Moon or Earth), it publishes a `payload_delivered` event, notifying the relevant sector that its requested equipment or resources have arrived.
-*   Upon returning to its origin, the rocket's mission is cleared, and it becomes `is_available` for a new task.
+## Helium-3 replenishment
 
----
+### Description and logic
 
-## Equations
+Request helium-3 from manufacturing only when both helium-3 and propellant stocks are below their thresholds and no earlier request is pending. The requested amount is the full helium-3 threshold, not the difference needed to reach it. Receipt of a helium-3 allocation increases stock and clears the pending marker.
 
-**Fuel Generation:**
-The amount of propellant generated $P_{\text{gen}}$ from a given amount of Helium-3 $He3_{\text{proc}}$ is calculated as:
+### Math
 
-```math
-\text{kWh}_{\text{avail}} = (He3_{\text{proc}} \times \text{GWh}_{\text{thermal}} \times 10^6) \times \eta_{\text{efficiency}}
-```
+Let $H$ be helium-3 stock, $F$ propellant stock, $H_{\min}$ and $F_{\min}$ their thresholds, and $b$ the pending-request indicator:
 
-```math
-P_{\text{gen}} = \frac{\text{kWh}_{\text{avail}}}{\text{kWh}_{\text{per\_kg\_prop}}}
-```
+$$
+q_H=\begin{cases}
+H_{\min},&H<H_{\min},\ F<F_{\min},\ b=0,\\
+0,&\text{otherwise}.
+\end{cases}
+$$
 
-Where:
-*   $\text{GWh}_{\text{thermal}}$ is the thermal energy per kg of He-3.
-*   $\eta_{\text{efficiency}}$ is the generator's conversion efficiency.
-*   $\text{kWh}_{\text{per\_kg\_prop}}$ is the energy needed to create 1 kg of propellant.
+A submitted request sets $b=1$. Receipt of amount $h$ gives:
 
-**Fuel Generator Grid Demand:**
-The generator's grid energy demand is not derived from He-3 thermal energy. A full generator step uses the configured `power_demand_kWh_per_step`; if less He-3 is available, demand scales with the fraction of the step that can run.
+$$
+H^{+}=H+h,\qquad b^{+}=0.
+$$
 
-```math
-\text{Energy}_{\text{demand}} =
-\text{Energy}_{\text{configured}} \times
-\frac{He3_{\text{proc}}}{He3_{\text{max\_per\_step}}}
-```
+### Configuration
 
-**Usable Power & Throttling:**
-Each generator draws from whatever power remains after earlier generators have taken their share. Its usable power is capped by both what's left and its own demand:
+| Setting | Default | Meaning |
+|---|---:|---|
+| Initial helium-3 stock | 0 kg | Saved state can replace it |
+| Initial propellant stock | 0 kg | Saved state can replace it |
+| Helium-3 threshold $H_{\min}$ | 1 kg | Also the request quantity; use a positive value |
+| Propellant threshold $F_{\min}$ | 5,000 kg | Controls replenishment requests, not a production ceiling |
 
-```math
-\text{Power}_{\text{usable}} = \max\left(0, \min\left(\text{Power}_{\text{remaining}}, \text{Energy}_{\text{demand}}\right)\right)
-```
+There is no request timeout or automatic retry while the pending marker remains set. Manufacturing's allocation rules are documented in [Manufacturing Sector](manufacturing_sector.md). Received quantities and restored stocks should be nonnegative; receipt and restoration do not comprehensively enforce that constraint.
 
-The fraction of demand actually met determines how much the generator's He-3 consumption and propellant output are scaled down:
+## Fuel production and grid demand
 
-```math
-f_{\text{power}} = \frac{\text{Power}_{\text{usable}}}{\text{Energy}_{\text{demand}}}
-```
+### Description and logic
 
-```math
-He3_{\text{consumed}} = He3_{\text{proc}} \times f_{\text{power}}
-```
+Estimate each generator's energy demand from the helium-3 it could process, assigning available feedstock sequentially in fleet order. During production, generators receive remaining actual helium-3 and grid energy in the same order. Partial energy allocation reduces helium-3 consumption and output proportionally.
 
-A generator is `is_throttled` whenever $f_{\text{power}} < 1$, and produces nothing ($f_{\text{power}} = 0$) when no power remains.
+The assumed helium-3 energy yield determines output; grid demand is a separate operating requirement. No water, hydrogen, oxygen, reaction partner, or other propellant feedstock is consumed. Consequently, the rule is not a complete material balance or fusion-reactor model. Fuel production continues whenever inputs permit, even above the replenishment threshold.
 
-**Rocket Fuel Calculation:**
+### Math
 
-The propellant needed for a round trip $P_{\text{total}}$ is the sum of the outbound and return legs.
+For one generator, let $r$ be helium-3 processing capacity in kg/hour, $\Delta h$ hours per step, $E_0$ full-step grid demand, and $A$ remaining grid allocation:
 
-```math
-P_{\text{outbound}} = \text{Payload}_{\text{outbound\_kg}} \times \text{Usage}_{\text{prop\_per\_kg}}
-```
+$$
+h_{\max}=r\Delta h,\qquad h_{\mathrm{available}}=\min(H,h_{\max}),
+\qquad E_d=E_0\frac{h_{\mathrm{available}}}{h_{\max}}.
+$$
 
-```math
-P_{\text{return}} = \text{Payload}_{\text{return\_kg}} \times \text{Usage}_{\text{prop\_per\_kg}}
-```
+For positive capacity and demand:
 
-```math
-P_{\text{total}} = P_{\text{outbound}} + P_{\text{return}}
-```
+$$
+E_u=\max(0,\min(A,E_d)),\qquad
+h_{\mathrm{used}}=h_{\mathrm{available}}\frac{E_u}{E_d}.
+$$
 
-In the current implementation, `_attempt_launch` always passes `0` for `Payload_outbound_kg`, so $P_{\text{outbound}} = 0$ and $P_{\text{total}} = P_{\text{return}}$ for every launch.
+With assumed thermal yield $\gamma$ in GWh/kg, conversion efficiency $\eta$, and energy cost $\epsilon$ in kWh/kg of propellant:
 
----
+$$
+f_{\mathrm{produced}}=
+\frac{h_{\mathrm{used}}\gamma\,10^6\eta}{\epsilon},
+\qquad
+H^{+}=H-h_{\mathrm{used}},\qquad F^{+}=F+f_{\mathrm{produced}}.
+$$
 
-## Configuration Options
+Zero processing capacity, zero feedstock, or nonpositive grid demand produces no fuel. A generator with positive demand but insufficient allocation is counted as energy-throttled, including when its allocation is zero.
 
-The sector is configured in the `world_system` JSON file, defining its fleet, fuel generators, and operational parameters. If `flight_distance` is omitted, the sector uses the shared `FLIGHT_DISTANCE_KM` lookup table in `world_system_defs.py`.
+### Configuration
 
-```json
-"transportation": {
-  "sector_name": "transportation",
-  "flight_distance": 384400,
-  "loading_time_steps": 24,
-  "he3_request_threshold_kg": 1.0,
-  "minimum_fuel_k_sp": 5000,
-  "rockets": [
-    {
-      "template_id": "comp_rocket",
-      "quantity": 3,
-      "config": {
-        "prop_usage_kg_per_payload_kg": 21.4,
-        "carrying_capacity_equipment": 22800
-      },
-      "metric_contributions": [
-        {
-          "metric_id": "IND-DUST-COV",
-          "contribution_type": "predefined",
-          "contribution_value": 0.1
-        }
-      ]
-    }
-  ],
-  "fuel_generators": [
-    {
-      "template_id": "comp_fuel_gen_rocket",
-      "quantity": 1,
-      "config": {
-        "efficiency": 0.5,
-        "thermal_GWh_per_kg": 163.9,
-        "kwh_per_kg_prop": 22.8,
-        "power_demand_kWh_per_step": 65,
-        "he3_kg_per_hour": 5
-      }
-    }
-  ]
-}
-```
+| Setting | Default | Required interpretation |
+|---|---:|---|
+| Fuel-generator fleet | Empty | One unit per configured entry unless quantity is specified |
+| Processing rate $r$ | 5 kg/hour | Positive |
+| Full-step grid energy $E_0$ | 65 kWh | Positive for operation |
+| Thermal yield $\gamma$ | 163.489 GWh/kg | Assumed positive conversion input |
+| Conversion efficiency $\eta$ | 0.025 | Use $0<\eta\leq1$ |
+| Energy cost $\epsilon$ | 50 kWh/kg | Must be positive |
 
-## TODO: Potential Improvements
+Only processing capacity scales with step duration; full-step grid demand remains fixed. Changing step length therefore changes the modeled grid energy per kilogram processed. Configuration ranges above describe meaningful operation; most are not automatically validated. See [Energy Sector](energy_sector.md) for allocation units and priorities.
 
-*   **[ ] Implement Queue Prioritization:** The transport queue is processed Last-In-First-Out (LIFO). A more robust system would allow for request prioritization based on urgency or the importance of the payload.
-*   **[ ] Model Outbound Cargo:** `_attempt_launch` always treats `outbound_payload_kg` as `0`; there's no mechanism yet for a request to carry cargo on the Earth-to-Moon leg, only on whichever single leg `request.payload` applies to.
-*   **[ ] Add Dynamic Fleet Expansion:** The sector should listen for `module_completed` events to dynamically add new rockets and fuel generators to its fleet as they are constructed.
+## Requests, payload mass, and launch admission
+
+### Description and logic
+
+A request specifies the requesting sector, payload quantities, origin, and destination. Empty payloads and identical endpoints are rejected. Requests are attempted newest-first, using the first available rocket. A failed attempt leaves the request queued and permits examination of older requests. If no rocket is available, processing stops.
+
+The selected rocket must carry the whole return payload; requests are neither split nor combined. A larger rocket later in the fleet is not tried when the first available rocket is too small. Launch does not check whether the rocket's recorded location matches the requested origin.
+
+### Math
+
+For payload quantities $q_k$ and catalogue unit masses $m_k$:
+
+$$
+M=\sum_kq_km_k.
+$$
+
+All payload types require a mass mapping. Unsupported types raise an error rather than receiving an estimated mass.
+
+For rocket capacity $C$ and propellant coefficient $\mu$:
+
+$$
+F_{\mathrm{required}}=\mu(M_{\mathrm{out}}+M_{\mathrm{return}})
+=\mu M,
+\qquad M_{\mathrm{out}}=0.
+$$
+
+Launch requires:
+
+$$
+M\leq C,\qquad F_{\mathrm{required}}>0,
+\qquad F\geq F_{\mathrm{required}}.
+$$
+
+The full round-trip fuel allowance is deducted immediately. Zero-mass or zero-coefficient missions do not launch. Distance affects travel duration but not this fuel calculation; vehicle dry mass, reserve fuel, staging, and gravity losses are absent.
+
+### Configuration
+
+| Setting | Default | Interpretation |
+|---|---:|---|
+| Rocket fleet | Empty | One rocket per configured entry unless specified |
+| Payload capacity $C$ | 22,800 kg | Maximum payload per leg |
+| Propellant coefficient $\mu$ | 21.4 kg/kg | Fuel per kilogram of carried payload |
+| Initial rocket location | Earth | Recorded state; not a launch-location constraint |
+| Payload quantities | Request-specific | Use positive quantities and valid mass mappings |
+
+For a 100 kg return payload, modeled fuel is $21.4\times100=2,140$ kg. The empty outbound leg adds no fuel under this approximation. Cargo availability and inventory at the collection destination are not checked or deducted before return delivery.
+
+## Mission timing and delivery
+
+### Description and logic
+
+A committed mission passes through outbound travel, loading at the destination, and inbound travel. Each update decrements the current phase timer and performs at most one transition. Outbound arrival sends an empty delivery notification; the requested cargo is delivered only upon returning to the origin. The rocket then becomes available again.
+
+For Earth resupply of a lunar base, the collection route is therefore Moon to Earth with cargo on the Earth-to-Moon return. The requesting sector receives the payload notification; there is no separate location-based recipient validation.
+
+### Math
+
+For distance $L$, configured speed $v$, and step length $\Delta h$:
+
+$$
+n_{\mathrm{flight}}=\left\lfloor\frac{L}{v\Delta h}\right\rfloor.
+$$
+
+Even a phase initialized with zero requires one update. With loading duration $n_{\mathrm{load}}$, total mission updates are:
+
+$$
+n_{\mathrm{mission}}=2\max(1,n_{\mathrm{flight}})+\max(1,n_{\mathrm{load}}).
+$$
+
+The launch step counts as the first update. A rocket completing its return cannot launch again until a later sector update because launch processing has already occurred.
+
+### Configuration
+
+| Setting | Default | Constraint or behavior |
+|---|---|---|
+| Flight distance $L$ | Shared route lookup | Explicit override must be positive; unknown routes raise an error |
+| Speed $v$ | 5,300 km/hour | Use a positive value |
+| Loading duration | 24 steps | Nonnegative; not automatically converted from hours |
+
+For 384,400 km at a one-hour step, each flight leg uses 72 updates after truncation; with 24 loading updates, the mission takes 168 updates including launch. This timing is a constant-speed approximation, not an orbital transfer calculation. No launch windows, failures, maintenance turnaround, or propellant boil-off are modeled.
+
+## Reporting and restoration
+
+### Description, math, and configuration
+
+Reports include fuel and helium-3 stocks, pending helium-3 request status, transport queue, rocket availability and mission state, fleet counts, launch count, fuel-generator demand and consumption, and energy-throttled generator count.
+
+Predefined launch contributions use the first rocket group's coefficients for every sector launch:
+
+$$
+M_m=v_mN_{\mathrm{launches}}.
+$$
+
+Return departures and arrivals do not add to this launch counter. A dust coefficient is a scenario contribution rather than a plume-physics calculation.
+
+Saved state restores stocks, pending request status, detailed transport requests, and rocket missions by fleet position, including phase timers and payloads. Saved counts can add rockets using the first rocket configuration but do not remove excess configured units. Fuel-generator count expansion during restoration currently does not take effect, so saved counts do not reliably recreate that fleet. Construction completions do not automatically add rockets or generators.
+
+Restore recipient inventories and manufacturing requests consistently with missions and pending helium-3 state. The sector does not reconcile these records across sectors; replaying a completed delivery or restoring a pending marker without its corresponding request can duplicate stock or block replenishment. Request status labels are retained, but launch processing does not filter requests by those labels.
+
+## References
+
+1. NASA Glenn Research Center. [Ideal Rocket Equation](https://www1.grc.nasa.gov/beginners-guide-to-aeronautics/ideal-rocket-equation/). Physical context for propulsion and vehicle mass; Proxima uses a payload-proportional approximation instead.
+2. NASA Technical Reports Server (2023). [Technology Assessment for Producing Propellant From Lunar Water](https://ntrs.nasa.gov/citations/20230005189). Research into extraction, purification, and electrolysis. This is context for real propellant processing, not evidence for Proxima's assumed helium-3 conversion rule.

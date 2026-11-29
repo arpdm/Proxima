@@ -1,188 +1,181 @@
 # World System Orchestration
 
-This document details the architecture of the `WorldSystem` orchestrator and the `world_system_builder` module that configures it. It also provides a guide for extending the simulation by adding new sectors.
+The world system coordinates sector initialization, energy allocation, sequential activity, performance evaluation, and policy execution. Sectors own their production and inventory rules; the world system determines when those rules run and how their results reach evaluation and policies.
 
-## `WorldSystem` - The Central Orchestrator
+Simulation research emphasizes explicit initialization, state variables, and process scheduling for reproducible model descriptions [1]. Studies of activation regimes show that update order can affect model behavior [2]. These references motivate documenting the schedule; they do not validate Proxima's sector order or physical assumptions.
 
-**Purpose:** The `WorldSystem` class (`proxima_model/world_system/world_system.py`) is a Mesa `Model` subclass and the heart of the simulation. It owns the shared `EventBus` and the per-sector instances, runs the main per-step power/metrics/policy pipeline, and hands off to the `EvaluationEngine` and `PolicyEngine`.
+## Configuration preparation and initialization
 
-**Core Responsibilities:**
-*   **Sector Initialization:** `_initialize_sectors()` iterates `config["agents_config"]` and calls `SectorFactory.create_sector(sector_name, self, sector_config, self.event_bus)` for each entry, storing the result in `self.sectors[sector_name]`. A sector that fails to construct is logged and skipped (not fatal to the rest of the simulation).
-*   **Event Bus:** `WorldSystem` creates a single `EventBus` instance and passes it to every sector at construction time. `WorldSystem` itself never publishes or subscribes — the bus exists purely so sectors can communicate directly (e.g. manufacturing publishing `resource_allocated` events to whichever sector made a `ResourceRequest`; see `world_system_defs.EventType` for the full list of event names in use).
-*   **Simulation Loop (`step` method):** Defines the exact order of operations for each simulation step (below).
-*   **Power Allocation:** Delegates the actual power-generation and distribution logic to the `EnergySector`, but is responsible for collecting demand from every other sector first and feeding the allocations back.
-*   **Coordination:** Acts as the intermediary between the sectors, the `EvaluationEngine`, and the `PolicyEngine`.
+### Description and logic
 
-### Simulation Step Lifecycle
+Combine the world definition, experiment settings, environment, component templates, and selected performance goals. Prepare sector configurations, optionally attach saved sector states, then initialize a shared event channel and the sectors. Initialize evaluation, environmental dynamics, and policies after sector construction.
 
-`WorldSystem.step()` executes the following sequence every simulation step:
+Component settings use layered precedence: template settings, then template defaults, then instance overrides. Missing templates are skipped. A sector that fails to initialize is logged and omitted while initialization of other sectors continues. This does not guarantee that the remaining world has all dependencies needed to run.
 
-1.  **Identify power consumers (`_get_power_consumers`):** Every sector in `self.sectors` except `"energy"` (excluded by name) that exposes a `get_power_demand` method.
-2.  **Aggregate power demand:** Calls `get_power_demand()` on each power consumer and clamps the result to `>= 0`, producing a `{sector_name: demand}` dict.
+### Math
 
-    **Ordering is load-bearing here:** this happens before `step()` is called on *any* sector this timestep. Some sectors — notably `ManufacturingSector` — decide task/robot assignment for the step inside `get_power_demand()` rather than inside `step()`, precisely so the demand number they report reflects the assignment about to execute, not the previous step's. If `get_power_demand()` were called after `step()`, or assignment were deferred to `step()`, the power allocation for a step would always be one step stale. See `documentation/sectors/manufacturing_sector.md` section B for the sector-side half of this contract.
-3.  **Allocate power:** Passes the full demand dict to `energy_sector.allocate_power(sector_demands)` (a no-op `{}` if no energy sector was configured). Internally `allocate_power`:
-    *   Re-clamps/snapshots the demands and sums them into `total_demand`.
-    *   Calls the energy sector's own `step(total_demand)` — this is the energy sector's `step()` method; it runs generation/charge-discharge logic and returns `available_power`. **This is the only place the energy sector's `step()` runs** — it is excluded from the generic per-sector step loop below.
-    *   If `available_power` covers `total_demand`, every sector gets exactly what it asked for.
-    *   Otherwise splits `available_power` across sectors proportionally to demand (default), or via an equal/max-min-fair split if `allocation_mode == AllocationMode.EQUAL`.
-    *   Returns a `{sector_name: allocated_power}` dict.
-4.  **Step all consuming sectors:** Calls `sector.step(allocated_power)` on each power consumer identified in step 1, passing its share from step 3.
-5.  **Collect metrics (`_collect_sector_metrics`):** Calls `get_metrics()` on *every* sector in `self.sectors` (including `energy` this time), not just the power consumers.
-6.  **Assemble model metrics:** `self.model_metrics = {"environment": {"step": self.steps}, **sector_metrics}`.
-7.  **Evaluate performance:** Passes `sector_metrics` and `dust_decay_per_step` to `self.evaluation_engine.evaluate(...)`. The resulting `performance_metrics` and `scores` are merged into `self.model_metrics["performance"]`.
-8.  **Apply policies:** Passes the complete `EvaluationResult` to `self.policy.apply_policies(evaluation_result)`, which applies effects (e.g. throttling) that sectors read back on their *next* step.
+For a component parameter $k$, the effective setting is:
 
-## `world_system_builder` - The Configuration Builder
+$$
+c_k=\begin{cases}
+c_{k,\mathrm{instance}},&\text{if supplied},\\
+c_{k,\mathrm{template\ default}},&\text{otherwise, if supplied},\\
+c_{k,\mathrm{template}},&\text{otherwise, if supplied},\\
+c_{k,\mathrm{component\ default}},&\text{otherwise}.
+\end{cases}
+$$
 
-**Purpose:** `proxima_model/world_system/world_system_builder.py` translates raw database documents (world system, experiment, environment, component templates, goals) into the plain configuration `dict` that `WorldSystem.__init__` consumes directly — no further transformation happens between the builder's output and the sectors' configs.
+For $n$ completed steps of duration $\Delta h$, simulated elapsed time is:
 
-**Entry point — `build_world_system_config(world_system_id, experiment_id, db, resume_state=True)`:**
-*   Loads the `world_systems`, `experiments`, and `environments` documents, plus every `component_templates` document (keyed by `_id`).
-*   Builds the base dict with keys `sim_time`, `hours_per_step`, `p_need` (hardcoded `2.0`), `agents_config`, `environment_name`, `metrics`, `resources`, and `dust_decay_per_step` — these are read back by `WorldSystem.__init__` as `self.config.get("hours_per_step", 1)` → `self.time_scale`, `self.config.get("goals", {})`, `self.config.get("metrics", [])`, and `self.config.get("dust_decay_per_step", 0.0)`.
-*   For each sector, instantiates that sector's builder with `component_templates`, calls `.build(...)` on the matching slice of `active_components[0]` (the function assumes a single component-group dict), and stores the result under `config["agents_config"][sector_name]`. If `resume_state` is true and `world_system["latest_state"]["sectors"][sector_name]` exists, that persisted state dict is attached to the sector's config as `latest_state` so the sector can resume mid-run instead of starting fresh.
-*   Finally builds `config["goals"]` via `GoalsSystemBuilder`.
+$$
+t=n\Delta h.
+$$
 
-**Sector builders** (all subclass `ComponentBuilder` except `GoalsSystemBuilder`):
+### Configuration
 
-| Builder | Produces (`agents_config[name]`) |
+| Input | Source and behavior |
 |---|---|
-| `EnergySectorBuilder` | `generators`, `storages` lists, split by template `type` (`power_generator` / `power_storage`) |
-| `ScienceSectorBuilder` | `science_rovers` list |
-| `ManufacturingSectorBuilder` | `isru_robots` list plus `initial_stocks` (passed through from the world system document, not templates) |
-| `EquipmentManufacturingSectorBuilder` | `initial_stocks` / `minimum_levels` merged from any component entry containing an `equipment_stock` / `minimum_levels` key (no templates involved) |
-| `TransportationSectorBuilder` | `rockets`, `fuel_generators` lists, plus every field of `TransportationConfig` defaulted and then overridden by any component entry that has no `template_id` (treated as sector-level config, not a component instance) |
-| `ConstructionSectorBuilder` | `printing_robots`, `assembly_robots` lists, plus `max_concurrent_projects` / `shell_storage_capacity` defaults overridable the same way as transportation |
-| `GoalsSystemBuilder` | `performance_goals` list, loaded from `db.find_by_id("goals", goal_id)` for each ID in `active_goal_ids`, skipping anything that isn't a `performance_goal` type document |
+| Step duration $\Delta h$ | Experiment setting; direct world configuration defaults to one hour when omitted |
+| Run length | Experiment setting; stopping is controlled outside the world update |
+| Environment | Name, resource assumptions, metric definitions, and dust-loss setting |
+| Component population | Template selections, quantities, and instance settings |
+| Goals | Selected performance goals with metric, target, direction, and weight |
+| Resume option | Defaults to attaching available saved sector state |
+| Random seed | Accepted by the underlying model; not sufficient alone to control every random draw used by sectors |
 
-**`ComponentBuilder` (base class):** Provides `_get_template(template_id)` (logs and returns `None` on a miss) and `_merge_config(component, template)`, which layers `template["config"]`, then `template["default_config"]`, then the component instance's own `config` (instance values win), and wraps the result in a `ComponentConfig` dataclass.
+Use a positive step duration. The database preparation path can pass a missing duration through without replacing it with the direct-configuration default. Changing duration also requires reviewing the scaling limits documented by individual sectors.
 
-**Dataclasses defined but only partially used:**
-*   `ComponentConfig` and `PerformanceGoal` are actively constructed and consumed (`PerformanceGoal.to_dict()` feeds `GoalsSystemBuilder`'s output).
-*   `WorldSystemConfig` is defined with the "proper" field names (e.g. `time_scale`) but is never instantiated anywhere in the codebase — `build_world_system_config` assembles and returns a plain `dict` (using `hours_per_step`, not `time_scale`) instead. See the TODO below.
+Only the first active component group is used. If no group exists, preparation returns before adding sectors or goals. With a group present, it prepares all six standard sectors, including empty fleets where no components are supplied. Missing or invalid goal records and non-performance goals are skipped.
 
-**Example — a `manufacturing` config as emitted into `agents_config`:**
-```json
-{
-  "sector_name": "manufacturing",
-  "initial_stocks": { "H2O_kg": 5.0, "He3_kg": 10.0 },
-  "isru_robots": [
-    {
-      "template_id": "comp_isru_robot",
-      "subtype": "standard",
-      "config": { "ice_extraction_power_kWh": 5.0, "isru_modes": ["ICE_EXTRACTION", "HE3_EXTRACTION"] },
-      "quantity": 4,
-      "metric_contributions": [
-        { "metric_id": "IND-DUST-COV", "contribution_type": "predefined", "contribution_value": 0.01 }
-      ]
-    }
-  ],
-  "latest_state": { "...": "only present when resume_state=True and a prior run persisted state" }
-}
+Configuration preparation forwards selected settings rather than every option a sector supports. In particular, energy allocation mode, science-domain and protection settings, manufacturing task and target overrides, and the optional proportional environmental mode are not automatically forwarded by the current database preparation path. Construction and transportation accept recognized sector-level overrides. A setting described in a sector document is therefore not necessarily available through every configuration source.
+
+## Energy coordination and sector execution
+
+### Description and logic
+
+Collect nonnegative demand from every non-energy sector that reports it. Demand collection occurs before sector execution and can include planning, such as manufacturing task assignment. Delegate generation, storage, and allocation to the energy sector, then run each participating sector with its assigned allocation.
+
+The standard prepared order is energy dispatch, science, manufacturing, equipment manufacturing, transportation, and construction. Direct world configurations follow their sector insertion order. The energy sector is recognized by its standard identity and is excluded from the ordinary activity loop.
+
+### Math
+
+For raw sector demand $d_{s,t}$:
+
+$$
+D_{s,t}=\max(0,d_{s,t}),\qquad D_t=\sum_sD_{s,t}.
+$$
+
+The energy sector determines allocations $A_{s,t}$. With valid inputs:
+
+$$
+0\leq A_{s,t}\leq D_{s,t}.
+$$
+
+For ordered participating sectors $s_1,\ldots,s_m$, the world evolves sequentially:
+
+$$
+x_t^{(i)}=\Phi_{s_i}\left(x_t^{(i-1)},A_{s_i,t}\right),
+\qquad i=1,\ldots,m.
+$$
+
+Here $x$ is shared world state and $\Phi$ denotes sector activity, including any immediate event effects. Later sectors can therefore observe earlier changes; this is not a simultaneous update from a frozen world state.
+
+### Configuration and limits
+
+Allocation mode and energy equations belong to [Energy Sector](energy_sector.md). Without an energy sector, all participating sectors receive zero allocation, but their updates still run: stored energy, mission timers, or bookkeeping may permit activity.
+
+A sector that does not report demand is not advanced by the generic activity loop, though its metrics can still be collected. With no requesting sectors, energy dispatch also does not advance. Returned unused allocations are not reclaimed or redistributed by the world system. Ordinary sector-execution errors are not centrally caught or rolled back.
+
+```mermaid
+flowchart TD
+    A[Collect sector demands and required task plans] --> B[Clamp negative demand to zero]
+    B --> C[Dispatch energy and calculate allocations]
+    C --> D[Run participating sectors in configured order]
+    D --> E[Deliver events immediately; recipients may buffer work]
+    E --> F[Collect sector metrics]
+    F --> G[Aggregate metric contributions]
+    G --> H[Apply environmental update]
+    H --> I[Evaluate goal scores]
+    I --> J[Store performance metrics and scores]
+    J --> K[Execute enabled policies]
+    K --> L[Next simulation step]
+    L --> A
 ```
 
-## How to Add a New Sector
+## Cross-sector communication
 
-Adding a new sector to the simulation involves four main steps:
+### Description and logic
 
-### Step 1: Create the Sector Class
+Sectors share one event channel for resource requests, equipment allocations, construction completions, and transport deliveries. Subscribers are notified immediately in subscription order. A receiving sector can update state immediately or buffer work until its own update; the world system provides no universal one-step delivery delay.
 
-Create a new Python file for your sector (e.g., `new_sector.py`) under `proxima_model/sphere_engine/`. The class must implement the following methods to integrate with `WorldSystem`:
+For example, equipment manufacturing runs before transportation in the standard order. A delivery buffered during transportation is therefore processed by equipment manufacturing on a later step. An immediate state change received by a sector that has not yet run can affect its current-step activity, even though its energy allocation was already calculated.
 
-```python
-# /proxima_model/sphere_engine/new_sector.py
+### Math and configuration
 
-class NewSector:
-    def __init__(self, model, config, event_bus):
-        self.model = model
-        self.config = config
-        self.event_bus = event_bus
-        # ... your initialization logic ...
+For an event with ordered recipients $1,\ldots,r$, successful notification effects compose as:
 
-    def get_power_demand(self) -> float:
-        # Called on every sector BEFORE any sector's step() for this timestep.
-        # If your sector needs to decide "what will I do this step" before it
-        # can report an accurate number (like ManufacturingSector's task
-        # assignment), do that planning here rather than in step().
-        return 100.0
+$$
+x^{(j)}=\Psi_j\left(x^{(j-1)},e\right),\qquad j=1,\ldots,r.
+$$
 
-    def step(self, allocated_power: float):
-        # Execute the sector's logic for one step, using allocated_power
-        # (<= what get_power_demand() asked for) to gate what can be done.
-        pass
+The event carries its payload and recipient information; each sector defines accepted types and timing. A failed recipient is logged and notification continues to other recipients. Events with no subscribers have no effect. There is no shared acknowledgment, retry, durable event history, or transaction spanning recipient updates.
 
-    def get_metrics(self) -> dict:
-        # Called on every sector (including energy) after all sectors have stepped.
-        return {
-            "metric_contributions": {
-                "IND-DUST-COV": 0.5
-            }
-        }
-```
+## Observation, environmental update, and policies
 
-### Step 2: Create the Sector Builder
+### Description and logic
 
-In `world_system_builder.py`, create a new builder class for your sector, subclassing `ComponentBuilder` if it needs template merging.
+Collect metrics from every initialized sector that provides them, including energy. Build the step's world snapshot, aggregate performance contributions, update environmental state, and calculate goal scores. Apply policies using that completed evaluation.
 
-```python
-# /proxima_model/world_system/world_system_builder.py
-# ... existing code ...
+Sector metrics are captured before policy execution. Policies can immediately change controls or issue construction requests, but sector activity is not rerun and the snapshot is not recollected. Thus the stored observations and live post-policy state represent different points in the update cycle.
 
-class NewSectorBuilder(ComponentBuilder):
-    def build(self, components: List[Dict[str, Any]]) -> Dict[str, Any]:
-        config = {"sector_name": "new_sector", "some_parameter": "default"}
-        # ... your logic to process components and build the config dict ...
-        logger.info("✅ Configured new sector")
-        return config
-```
+### Math
 
-### Step 3: Register the Sector in `SectorFactory`
+Let $x_t^*$ be world state after sector execution, $m_t$ the collected observations, $v_t$ evaluated performance, and $u_{t+1}$ policy decisions:
 
-In `proxima_model/sphere_engine/sector_factory.py`, import your new sector class and add a branch to the `if/elif` chain in `SectorFactory.create_sector` (there is no registry dict — dispatch is a hardcoded string match on the lower-cased `sector_type`):
+$$
+m_t=\mathcal{O}(x_t^*),\qquad
+v_t=\mathcal{V}(m_t),\qquad
+u_{t+1}=\mathcal{P}(v_t,x_t^*).
+$$
 
-```python
-# /proxima_model/sphere_engine/sector_factory.py
-from .new_sector import NewSector  # <-- IMPORT
+These expressions describe responsibilities, not new scoring or control formulas. Environmental evolution can depend on retained performance state as well as the current observations.
 
-class SectorFactory:
-    @staticmethod
-    def create_sector(sector_type: str, model, config, event_bus) -> Any:
-        sector_type = sector_type.lower().strip()
-        ...
-        elif sector_type == "new_sector":          # <-- ADD BRANCH
-            return NewSector(model, config, event_bus)
-        ...
-```
+### Configuration
 
-`WorldSystem._initialize_sectors()` will pick it up automatically as long as `config["agents_config"]` contains a `"new_sector"` key — no changes to `world_system.py` are needed.
+Dust loss defaults to zero. Flat subtraction is the default environmental mode; optional proportional loss replaces it and initializes active removal to zero. These modes are not numerically equivalent. Their equations and assumptions are defined in [Environmental Policies](../policies/environmental_policies.md).
 
-### Step 4: Integrate the Builder
+Policy roster, execution order, and failure handling are defined in [Policy Engine](../policies/policy_engine.md). The world snapshot retains performance metrics and scores but does not retain the collected policy-outcome report. The world update itself neither writes persistent history nor stops automatically when a goal is reached.
 
-In `world_system_builder.py`, in `build_world_system_config`, instantiate and run your new builder before the goals section is built:
+## Resume behavior and reproducibility
 
-```python
-# /proxima_model/world_system/world_system_builder.py
-# ... existing code ...
+### Description and logic
 
-def build_world_system_config(...):
-    # ... existing builder calls ...
+When resume is enabled, attach available saved states to the corresponding sector configurations. Each sector restores only the quantities it supports. The world-level step counter, evaluation state, environmental history, event subscriptions' pending work, and random states are not collectively reconstructed from those sector snapshots.
 
-    construction_builder = ConstructionSectorBuilder(component_templates)
-    config["agents_config"]["construction"] = construction_builder.build(components_dict.get("construction", []))
+### Math and configuration
 
-    # Add your new builder here
-    new_sector_builder = NewSectorBuilder(component_templates)
-    config["agents_config"]["new_sector"] = new_sector_builder.build(components_dict.get("new_sector", []))
+For sector $s$, restoration is a sector-specific mapping:
 
-    # Build goals configuration
-    goals_builder = GoalsSystemBuilder(db)
-    # ... existing code ...
-```
+$$
+x_{s,0}=\mathcal{R}_s(c_s,\widehat{x}_s),
+$$
 
-Finally, add a `"new_sector": [...]` entry under `active_components[0]` in your world system JSON/document to define its components; the builder will process it on the next run.
+where $c_s$ is configuration and $\widehat{x}_s$ is saved state. In general, $x_{s,0}$ need not equal the original complete sector state.
 
-## TODO: Potential Improvements
+Disable resume for initialization solely from configuration. For repeatable comparisons, keep component populations, sector order, time step, environmental mode, and all random sources consistent. A model seed alone does not guarantee identical results because some sectors use separate random generators. The specific restoration omissions remain documented with each sector.
 
-*   **[ ] Resolve the `WorldSystemConfig` dead code:** It documents the "intended" config shape (including `time_scale`), but `build_world_system_config` never instantiates it and instead returns a hand-built dict keyed `hours_per_step`. Either construct `WorldSystemConfig` and derive the dict from it (giving validation via `__post_init__`), or remove the dataclass to stop it drifting further from reality.
-*   **[ ] Replace the energy-sector name check with a role/interface check:** `_get_power_consumers()` excludes the energy sector by comparing `name != "energy"` rather than checking for an explicit "is a power producer" capability. A world system that names its energy sector anything else, or a config with more than one producer-like sector, would silently misbehave.
-*   **[ ] Make failed sector initialization more visible:** `_initialize_sectors()` only logs and continues if `SectorFactory.create_sector` raises, which means a misconfigured sector can silently vanish from `self.sectors` rather than failing the run loudly.
+## Sector responsibilities
+
+| Document | Detailed behavior owned there |
+|---|---|
+| [Energy](energy_sector.md) | Generation, storage, and allocation |
+| [Science](science_sector.md) | Rover activity, batteries, production, and domain knowledge |
+| [Manufacturing](manufacturing_sector.md) | Resource extraction, task assignment, and inventory allocation |
+| [Equipment manufacturing](equipment_manufacturing_sector.md) | Equipment stock, backlog, and replenishment |
+| [Transportation](transportation_sector.md) | Propellant assumptions, collection missions, and delivery |
+| [Construction](construction_sector.md) | Shell production and module assembly |
+
+## References
+
+1. Grimm, V., et al. (2020). [The ODD Protocol for Describing Agent-Based and Other Simulation Models: A Second Update to Improve Clarity, Replication, and Structural Realism](https://www.jasss.org/23/2/7.html). *JASSS*, 23(2), 7. Guidance for describing initialization, scheduling, and submodels; not a claim of formal ODD compliance here.
+2. [Activation Regimes in Opinion Dynamics: Comparing Asynchronous Updating Schemes](https://www.jasss.org/18/3/8.html) (2015). *JASSS*, 18(3), 8. Research illustrating the importance of activation regimes in agent-based models; not a calibration of Proxima's schedule.

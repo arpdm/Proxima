@@ -1,140 +1,206 @@
 # Science Sector
 
-**Purpose:** The `ScienceSector` orchestrates all scientific research activities within the simulation. Its primary function is to manage a fleet of `ScienceRover` agents to generate a cumulative science score, which can unlock new technologies or fulfill mission objectives. It also runs a receding-horizon growth policy that orders new rovers from the manufacturing/logistics pipeline to keep pace with a target science growth rate.
+The science sector operates battery-powered rovers, measures science production, and accumulates knowledge by domain. It receives completed rovers from construction and supplies fleet measurements to growth policy. Target selection and rover-ordering equations are defined in [Science Policies](../policies/science_policies.md).
 
-**Core Components:**
+NASA rover-planning research identifies energy and other operational constraints as limits on science activity [1]. Proxima represents these through a simplified battery and activity model; it does not implement NASA's planning algorithms. Research on R&D capital discusses knowledge obsolescence [2], but does not establish that scientific knowledge physically disappears or validate Proxima's domain decay rates. Science units, domain efficiencies, and decay are scenario abstractions.
 
-*   **`ScienceRover`:** The primary agent within the sector. Each rover is an independent entity with its own battery (`battery_capacity_kWh`, `current_battery_kWh`), power consumption rate (`power_usage_kWh_per_step`), and science generation rate (`science_generation`). Its behavior is governed by its internal state, primarily its battery level, and its `status` (`IDLE`, `OPERATIONAL`, `CHARGING`, `LOW_BATTERY`, `THROTTLED`).
-*   **`ScienceSectorConfig`:** Scalar configuration and runtime counters for the sector, including growth-policy parameters (`growth_duration_sp`, `lead_time_L`, `planning_horizon_H`, `safety_margin_beta`, `max_pipeline_capacity`, `expected_losses`) and tracked state (`current_growth_rate`, `S_0`, `rovers_in_pipeline`, `total_rovers`, `operational_rovers`, `p_eff`).
+## Operating sequence
 
-## Operational Cycle & Key Algorithms
+The sector reports charging demand before energy allocation. During execution, it selects which rovers are restricted, shares available charging energy among eligible depleted rovers, and lets each remaining rover either operate or charge. It then updates production totals, domain knowledge, and measured growth.
 
-**A. Throttling (`step`)**
-
-A system-wide `throttle_factor` is applied before any power math. For each rover, a random draw against `throttle_factor` decides whether it is marked `THROTTLED` and excluded from this step's power allocation and operation entirely. This is a key mechanism for policies (like the Dust Coverage Policy) to influence the sector's activity level via `set_throttle_factor`. Deciding throttling first, and filtering throttled rovers out before any power distribution, ensures a throttled rover never ties up a power share it won't use.
-
-**B. Fair-Share Power Distribution (`_fair_share`)**
-
-Only un-throttled rovers that actually need to charge (`current_battery_kWh < power_usage_kWh_per_step`) are considered demanders; each rover's demand is the energy needed to reach full capacity (`battery_capacity_kWh - current_battery_kWh`). `_fair_share` performs a max-min fair split across just those rovers: available power is divided evenly among all current demanders, any rover whose remaining demand is covered by that even share is fully satisfied and removed, and its unused share is rolled back into the pool and re-split among the rovers still waiting, repeating until all demand is met or power runs out. A rover with a full battery is excluded from the split up front, so its unused share is never withheld from rovers that need to charge.
-
-**C. Rover Operation (`ScienceRover.step`)**
-
-Each un-throttled rover then executes its own `step` logic with the power allocated to it:
-*   If it has enough battery, it operates, consuming `power_usage_kWh_per_step` and generating `science_generation` science, and its status becomes `OPERATIONAL`.
-*   If it lacks power to operate, it attempts to charge from its allocation, becoming `CHARGING` (or `LOW_BATTERY` if still under the operating threshold afterward).
-
-**D. Metric & Growth Aggregation (`step`)**
-
-The sector aggregates `step_science_generated` and total power consumed by all rovers during the step, adds the science to `total_science_cumulative`, appends `(step, step_science_generated)` to `science_history`, and recalculates the current growth rate.
-
-**E. Growth-Rate Measurement (`_calculate_growth_rate`)**
-
-Using a sliding window of the last `growth_duration_sp` entries in `science_history`, the sector fits the observed science-production rate to an exponential model `S(t) = S_0 * 2^(r*t)` and solves for `r = log2(S_current / S_0) / t_elapsed`, updating `current_growth_rate` and `S_0` (the production rate at the start of the window). Degenerate cases (fewer than two history samples, non-positive rates, or zero elapsed time) fall back to `current_growth_rate = 0.0`.
-
-**F. Receding-Horizon Growth Algorithm (`_apply_growth_algorithm`, triggered by `control_science_growth_rate`)**
-
-Algorithm from `science_policies.md`:
-1.  Calculate effective productivity `p_eff = p * a * u`, where `a` (`availability_factor_a`) is the fraction of rovers currently `OPERATIONAL` and `u` (`utilization_factor_u`) is `1 - throttle_factor`.
-2.  Compute the future target science rate at the planning horizon, `S_target(t+H)`, from `S_0` and the configured `growth_rate_sp`.
-3.  Determine required rovers `R_req = ceil(S_target / p_eff)`.
-4.  Forecast available rovers `R_fore = total_rovers - expected_losses + rovers_in_pipeline`.
-5.  Compute the order quantity `q(t) = max(0, ceil((1+safety_margin_beta) * R_req) - R_fore)`.
-6.  Cap the order at the remaining pipeline capacity (`max_pipeline_capacity - rovers_in_pipeline`), logging a warning if the request is capped.
-7.  If the capped order is non-zero, increment `rovers_in_pipeline` and publish one `CONSTRUCTION_REQUEST` event per ordered rover (`module_id="comp_science_rover"`) so each unit is tracked individually through the pipeline.
-
-**G. Fleet Growth (`handle_module_completed`, `_create_rover`)**
-
-The sector subscribes to `module_completed` events on the event bus. When a `comp_science_rover` module completes for this sector, `_create_rover` instantiates a new `ScienceRover` and decrements `rovers_in_pipeline` (if positive). Each new rover's `unique_id` is derived from `len(self.science_rovers)` (the fleet size before the new rover is appended), which stays unique even when rovers are created outside the normal increment path (see state restoration below), since it depends on the actual list length rather than a counter that `_apply_latest_state` may not advance.
-
-**H. State Restoration (`_apply_latest_state`)**
-
-On construction, if a `latest_state` snapshot is supplied, the sector restores its counters (`total_science_cumulative`, `total_rovers`, `operational_rovers`, `rovers_in_pipeline`, `current_growth_rate`, `S_0`, `p_eff`) and, if the saved `total_rovers` exceeds the number of agents actually spawned, tops up the fleet by calling `_create_rover(..., increment_total=False)` for each missing rover so the restored count isn't double-applied.
-
-**Interaction with the World System:**
-
-*   **Metric Contribution:** The sector reports its contributions via `get_metrics`, including `IND-DUST-COV`: the number of *operational* rovers contributes to overall dust coverage, simulating the environmental impact of their activity (`_create_metric_map`, driven by each rover config's `metric_contributions`).
-*   **Policy Interface:** `set_throttle_factor` is a direct interface for the `PolicyEngine` to raise or lower the sector's operational tempo.
-*   **Dynamic Growth:** The sector listens for `module_completed` events, allowing it to dynamically add new rovers as they are constructed, and itself drives that construction by publishing `CONSTRUCTION_REQUEST` events via the growth algorithm.
-
-## Equations
-
-**Science Metric as Technology Unlock Driver:**
-
-```math
-S_t = S_{t-1} + \eta_{\mathrm{SCI}} \cdot r_{\mathrm{SCI}}(t) - \delta_{\mathrm{SCI}} \, S_{t-1}
+```mermaid
+flowchart TD
+    A[Report charging demand] --> B[Receive sector energy allocation]
+    B --> C{Rover protected from throttle?}
+    C -- Yes --> E[Eligible for activity]
+    C -- No --> D{Pass random throttle draw?}
+    D -- No --> F[Skip operation and charging]
+    D -- Yes --> E
+    E --> G[Share charging energy among eligible depleted rovers]
+    G --> H{Battery sufficient at start of rover step?}
+    H -- Yes --> I[Consume battery energy and produce science]
+    H -- No --> J[Charge only; produce no science this step]
+    I --> K[Aggregate production and update domain knowledge]
+    J --> K
+    F --> K
+    K --> L[Update production history and growth measurement]
 ```
 
-Unlock condition:
+## Activity restriction and protected capacity
 
-```math
-S_t \geq S_{\mathrm{fusion}} \quad \Rightarrow \quad \text{Fusion technology unlocked}
-```
+### Description and logic
 
-**Explanation:**
-*   $S_t$: cumulative science score.
-*   $\eta_{\mathrm{SCI}}$: science efficiency per rover-hour/mission.
-*   $r_{\mathrm{SCI}}(t)$: science rate at time \(t\).
-*   $\delta_{\mathrm{SCI}}$: knowledge decay rate.
-*   Crossing $S_{\mathrm{fusion}}$ unlocks helium-3 fusion tech.
+Unprotected rovers skip a step with probability equal to the current throttle. A skipped rover neither operates nor charges. Protected rovers bypass that draw, but remain subject to battery and charging constraints.
 
-**Growth-Rate Fit:**
+Protection selects the first portion of the fleet in its existing order; it does not select by science domain or productivity. The selection must be explicitly applied. Merely setting a stored fraction does not mark rovers, and newly added rovers start unprotected until selection is applied again.
 
-```math
-S(t) = S_0 \cdot 2^{r t} \quad \Rightarrow \quad r = \frac{\log_2(S_{\text{current}} / S_0)}{t_{\text{elapsed}}}
-```
+### Math
 
-**Receding-Horizon Rover Ordering:**
+For fleet size $N$ and requested protected fraction $f$:
 
-```math
-p_{\text{eff}} = p \cdot a \cdot u
-```
+$$
+N_p=\operatorname{round}(fN).
+$$
 
-```math
-R_{\text{req}} = \left\lceil \frac{S_{\text{target}}(t+H)}{p_{\text{eff}}} \right\rceil
-```
+Rounding uses nearest-integer rounding with ties to the even integer. With throttle $\theta$, expected eligibility before battery constraints is:
 
-```math
-R_{\text{fore}} = R_{\text{total}} - \text{Losses}_{\text{expected}} + R_{\text{pipeline}}
-```
+$$
+\mathbb{E}[N_{\mathrm{eligible}}]=N_p+(N-N_p)(1-\theta).
+$$
 
-```math
-q(t) = \max\left(0,\ \lceil (1+\beta) \cdot R_{\text{req}} \rceil - R_{\text{fore}}\right)
-```
+Eligibility is not equivalent to actual production.
 
-## Configuration Options
+### Configuration
 
-The sector is configured in the `world_system` JSON file, defining its rover fleet and growth-policy parameters.
+Throttle and protected fraction default to zero. Ordinary updates clamp both to $[0,1]$. No automatic protected-fleet sizing or domain-priority rule is active. The dust decision rule belongs to [Environmental Policies](../policies/environmental_policies.md).
 
-```json
-"science": {
-  "sector_name": "science",
-  "growth_duration_sp": 6,
-  "lead_time_L": 2,
-  "planning_horizon_H": 60,
-  "safety_margin_beta": 0.1,
-  "max_pipeline_capacity": 10,
-  "expected_losses": 0,
-  "science_rovers": [
-    {
-      "quantity": 4,
-      "config": {
-        "power_usage_kWh": 0.2,
-        "science_generation": 0.5,
-        "battery_capacity_kWh": 20
-      },
-      "metric_contributions": [
-        {
-          "metric_id": "IND-DUST-COV",
-          "contribution_type": "predefined",
-          "contribution_value": 0.01
-        }
-      ]
-    }
-  ]
-}
-```
+## Charging demand and rover operation
 
-## TODO: Potential Improvements
+### Description and logic
 
-*   **[ ] Losses Modeling:** `expected_losses` is currently a static config value; it is never updated to reflect actual rover attrition over time.
-*   **[ ] Per-Rover Capability:** Unlike the manufacturing sector's per-robot `isru_modes`, all science rovers are treated as interchangeable; there is no mechanism for specialized rover types or capability matching.
+A rover requests charging only when its battery cannot support one operating step; it then requests enough energy to fill the battery. The sector's initial demand includes all such rovers before throttle selection. Its internal allocation excludes throttled rovers and uses max-min fair sharing: satisfy small charging needs and redistribute the remaining energy equally among larger needs.
+
+A rover with enough battery operates without drawing grid energy. Otherwise it charges and produces no science during that step, even if charging reaches the operating threshold. Charging is lossless in this model, with no separate charging-rate limit, battery aging, or thermal constraint.
+
+### Math
+
+Let $B_i$ be current battery energy, $C_i$ capacity, $e_i$ operating energy per step, and $y_i$ science output per operation. For valid battery states:
+
+$$
+d_i=\begin{cases}
+C_i-B_i,&B_i<e_i,\\
+0,&B_i\geq e_i.
+\end{cases}
+$$
+
+Let $\mathcal{E}$ contain eligible rovers needing charge, and $A\geq0$ be allocated grid energy. Their allocations satisfy:
+
+$$
+a_i=\min(d_i,\alpha),
+\qquad
+\sum_{i\in\mathcal{E}}a_i=\min\left(A,\sum_{i\in\mathcal{E}}d_i\right).
+$$
+
+The numerical redistribution stops at a remaining budget of $10^{-9}$ or less. For an eligible rover:
+
+$$
+(B_i^{+},Y_i,E_{\mathrm{grid},i})=
+\begin{cases}
+(B_i-e_i,\;y_i,\;0),&B_i\geq e_i,\\
+(B_i+a_i,\;0,\;a_i),&B_i<e_i.
+\end{cases}
+$$
+
+A skipped rover retains its battery energy and produces zero. Grid consumption counts charging energy only; battery energy used for science is a separate quantity.
+
+### Configuration
+
+| Setting | Default | Current interpretation |
+|---|---:|---|
+| Initial fleet | Empty | Each configured group defaults to one rover |
+| Operating power | 0.2 | Multiplied by simulated hours per step to obtain operating kWh |
+| Battery capacity | 20 kWh | Also multiplied by the numerical step-duration value |
+| Science per operation | 0.5 units | Not multiplied by step duration |
+| Science domain | General | One configured domain per rover |
+| Initial rover science total | 0 | Separate from the sector cumulative total |
+
+Use nonnegative energy and output parameters, and capacity sufficient for an operating step. The current model does not comprehensively validate these conditions.
+
+**Time-scaling limits:** physical battery capacity should not depend on step duration, but currently does. When initial charge is omitted, the already-scaled capacity is multiplied by step duration again. An explicit positive initial charge is scaled once; a zero or negative value instead initializes a full battery. Initial charge is not clamped to capacity. These behaviors can produce invalid charge levels away from a one-hour step. Science output remains per operation, so changing step duration also changes production per simulated hour.
+
+## Production and domain knowledge
+
+<a id="dynamics"></a>
+
+### Description and logic
+
+Sum actual production by domain and retain a separate cumulative raw science total. Raw cumulative science never decays. Domain knowledge can decay and applies its own conversion efficiency to new production. Once a domain has entered the ledger, it continues to decay during steps with no output. A configured domain with no recorded activity need not appear in the ledger yet.
+
+The ledger records knowledge; it does not itself evaluate technology thresholds or activate capabilities. Protected activity alone does not guarantee a technology unlock or dust mitigation.
+
+### Math
+
+For domain $d$, production $P_{d,t}$, retained knowledge $K_{d,t}$, conversion efficiency $\eta_d$, and per-step decay $\delta_d$:
+
+$$
+P_{d,t}=\sum_{i:\,\mathrm{domain}(i)=d}Y_{i,t},
+\qquad
+K_{d,t+1}=(1-\delta_d)K_{d,t}+\eta_dP_{d,t}.
+$$
+
+The separate raw cumulative total $Q_t$ follows:
+
+$$
+Q_{t+1}=Q_t+\sum_dP_{d,t}.
+$$
+
+For constant production and $0<\delta_d\leq1$, domain knowledge approaches:
+
+$$
+K_d^*=\frac{\eta_dP_d}{\delta_d}.
+$$
+
+This is an equilibrium, not a universal upper bound: a domain initially above it declines toward it. For $0<\delta_d<1$ and a threshold $K_{\mathrm{target}}>K_{d,0}$, constant production reaches that threshold in finite time if $K_d^*>K_{\mathrm{target}}$; equality only approaches it asymptotically. At zero decay, positive effective production accumulates without a finite equilibrium. These are analytical properties, not an implemented technology-unlock policy.
+
+### Configuration
+
+Domain decay defaults to zero and conversion efficiency to one. Use $0\leq\delta_d\leq1$ and $\eta_d\geq0$; these ranges are modeling requirements rather than automatically enforced validation. Rates are per simulation step and are not automatically recalibrated when step duration changes. Domain knowledge initializes empty and has no configured restored starting balance in the current sector.
+
+## Production-growth measurement
+
+### Description and logic
+
+Compare production at the start and end of a sliding measurement window. This is an endpoint growth estimate, not a regression or a measure of cumulative knowledge growth. The starting observation also becomes the production reference used by growth planning.
+
+### Math
+
+For positive endpoint production $P_a,P_b$ and observation steps $t_b>t_a$:
+
+$$
+r=\frac{\log_2(P_b/P_a)}{t_b-t_a}.
+$$
+
+The result is base-two growth per step: $r=0$ indicates unchanged output and $r<0$ indicates decline. Fewer than two observations, nonpositive output, or nonpositive elapsed time yields a reported zero; that fallback does not establish stable production.
+
+### Configuration
+
+The sector's initial measurement window is one step; active growth policy replaces it with the duration described in [Science Policies](../policies/science_policies.md). Use at least two observations for a meaningful estimate. History is retained up to approximately twice the configured window. No smoothing, uncertainty interval, or correction for stochastic throttling is applied.
+
+## Fleet additions
+
+### Description and logic
+
+A completed science-rover module addressed to this sector creates one rover using the first configured rover group. It increases fleet count and reduces the pending count if positive. Without a rover configuration, the completion cannot create a rover. Other module types or recipients are ignored.
+
+### Math and configuration
+
+For one accepted completion, fleet count $N$ and pending count $P$ change as:
+
+$$
+N^{+}=N+1,\qquad P^{+}=\max(0,P-1).
+$$
+
+The first rover group's battery, output, and domain settings govern all additions. There is no domain-specific construction assignment or duplicate-completion detection. Ordering thresholds, pipeline capacity, and target selection remain in the science policies document.
+
+## Metrics and restoration
+
+### Description, math, and configuration
+
+Reports include current output, cumulative raw science, domain knowledge, operational and total rover counts, pending rovers, charging demand, measured growth, and estimated productivity. Charging demand reported after activity describes the updated batteries and can differ from demand used for that step's allocation.
+
+Predefined metric contributions use coefficients from the first rover group for all operational rovers:
+
+$$
+M_m=v_mN_{\mathrm{operational}}.
+$$
+
+These coefficients are not scaled by step duration or differentiated by domain. The configured contribution can represent dust; it is not a direct physical dust-deposition calculation.
+
+Saved state restores sector totals, pending count, recent output, and growth summary values. A larger saved fleet adds rovers from the first configuration; a smaller saved count does not remove existing rovers and can leave the reported count inconsistent with the actual fleet.
+
+Individual battery states, production history, domain knowledge, protected-rover selections, and random-generator state are not restored by the sector snapshot. Newly created rovers use their initialization settings. A restored productivity summary is also not sufficient to reconstruct the live factors used for subsequent reporting. Restoration therefore preserves selected counters rather than an exact continuation of science activity.
+
+## References
+
+1. NASA Ames Research Center. [Planning & Scheduling Group](https://www.nasa.gov/intelligent-systems-division/autonomous-systems-and-robotics/planning-and-scheduling-group/). Research context for rover operations under energy, timing, and resource constraints; not the source of Proxima's battery equations or scheduling rule.
+2. Hall, B. H. (2007). [Measuring the Returns to R&D: The Depreciation Problem](https://www.nber.org/papers/w13473). NBER Working Paper 13473. Economic treatment of R&D depreciation and obsolescence; conceptual context only, not empirical calibration of lunar science decay.

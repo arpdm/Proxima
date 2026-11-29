@@ -2,12 +2,6 @@
 
 **Status:** Draft | **Source:** `documentation/proxima_technosphere_architecture.md` (Draft v0.1)
 
-This is the high-level roadmap only — a map of phases and what each one builds,
-not an implementation-ready spec. Each phase gets its own detailed plan doc when
-it's about to start, following the pattern of
-[`technosphere_implementation_plan_increment_1.md`](./technosphere_implementation_plan_increment_1.md)
-(scope, exact files, acceptance test, verification steps).
-
 ## Why this ordering
 
 The architecture doc's own incremental delivery table (§10.3) and roadmap (§13)
@@ -44,12 +38,3 @@ is scoped in detail.
   exists conceptually in the project, but wiring it to the technosphere's
   growing action space is not part of any phase above; it's a consumer of
   Phase 4+ output, to be scoped separately once capabilities exist to explore.
-
-## Next step
-
-Phase 1 already has a detailed plan:
-[`technosphere_implementation_plan_increment_1.md`](./technosphere_implementation_plan_increment_1.md).
-Each subsequent phase should get an equivalent detailed doc
-(`technosphere_implementation_plan_increment_N.md`) written just before that
-phase starts, grounded against the codebase state at that time rather than
-drafted far in advance.

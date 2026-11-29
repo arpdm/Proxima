@@ -44,6 +44,11 @@ class ScienceRover(Agent):
         # Power consumption per step (kWh/step) = hourly rate (kWh/h) * hours per step
         self.power_usage_kWh_per_step = float(self.config.get("power_usage_kWh", 0.2)) * model.time_scale
         self.science_generation = float(self.config.get("science_generation", 0.5))
+        self.science_domain = str(self.config.get("science_domain", "general"))
+
+        # Set only via ScienceSector.set_protected_fraction, never from config -
+        # a protected rover skips the dust throttle draw (architecture §7.1, §8.1).
+        self.protected = False
 
         # Battery capacity scales too - represents energy available per step
         self.battery_capacity_kWh = float(self.config.get("battery_capacity_kWh", 20)) * model.time_scale
@@ -108,4 +113,6 @@ class ScienceRover(Agent):
             "status": self.status.value,
             "is_operational": self.status == RoverStatus.OPERATIONAL,
             "type": "science_rover",
+            "science_domain": self.science_domain,
+            "protected": self.protected,
         }

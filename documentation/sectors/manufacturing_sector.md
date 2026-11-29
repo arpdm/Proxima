@@ -1,138 +1,215 @@
 # Manufacturing Sector
 
-**Purpose:** The `ManufacturingSector` manages all In-Situ Resource Utilization (ISRU) operations on the lunar base. It orchestrates a fleet of unified ISRU robots to produce essential resources like Helium-3, water, and metals. The sector operates as an intelligent, demand-driven factory, automatically prioritizing tasks based on the current stock levels of critical resources and fulfilling requests from other sectors.
+Manufacturing assigns in-situ resource utilization (ISRU) robots to water extraction, regolith extraction, and helium-3 recovery. It replenishes resource stocks according to configured minimums and fulfills resource requests from other sectors. Equipment provisioning and module assembly belong to [Equipment Manufacturing](equipment_manufacturing_sector.md) and [Construction](construction_sector.md).
 
-**Core Components:**
-*   **`ISRUAgent`:** A versatile agent that can be configured to perform various tasks, including ice extraction, regolith processing, and Helium-3 generation. Each mode has distinct power requirements and resource outputs.
-*   **`BufferTarget`:** A data object that defines the desired inventory level for a specific resource, with `min` and `max` thresholds. These targets drive the sector's entire decision-making process.
-*   **`TaskDefinition`:** Maps an abstract task (e.g., `TaskType.WATER`) to a specific `ISRUAgent` operational mode (e.g., `ICE_EXTRACTION`) and its primary resource output. The `isru_mode` field can also be set per-task from config (see `custom_tasks` below), so new tasks don't require a code change.
-*   **`StockFlow`:** A transaction object that represents any change in resources. It ensures that all resource generation, consumption, and allocation within a single step are processed atomically, preventing race conditions and ensuring data integrity.
-*   **`ResourceRequest`:** A data object representing a request for a specific amount of a resource from another sector.
+NASA describes ISRU as collecting and processing local materials for use in exploration [1]. Helium-3 research considers regolith composition, excavation, heating, and recovery processes [2]. These provide physical context; Proxima implements simplified output rules, not those engineering models. The cited research does not validate the simulation's production rates, energy requirements, concentration distribution, or stock targets.
 
-**Shared Enums:** Resource stock keys (`ResourceType`) and metric contribution types (`MetricContributionType`) live in `world_system_defs.py` rather than as hardcoded strings, so the manufacturing, transportation, and ISRU code all refer to the same constants.
+## Operating sequence
 
-## Operational Cycle & Key Algorithms
+Plan robot tasks once per simulation step, normally before energy allocation so requested energy reflects the selected tasks. During sector execution, reserve stock for requests, operate eligible robots, then apply queued inventory changes and notify recipients.
 
-The sector's logic is a sophisticated loop of assessing needs, assigning tasks, and processing results.
-
-**A. Deficiency-Driven Task Prioritization (`_calculate_task_priorities`)**
-This is the core decision-making algorithm. It determines which resources are most needed and by how much.
-
-*   For each resource with a defined `BufferTarget`, it calculates the `deficiency`.
-    ```math
-    \text{Deficiency} = \max(0, \text{Target}_{\min} - \text{Stock}_{\text{current}})
-    ```
-*   It returns `(task, deficiency)` pairs sorted from the largest deficiency to the smallest. The magnitude is kept (not just the ordering) because task assignment uses it to decide *how many* robots a task deserves, not just whether it goes first.
-
-**B. Power-Gated Task Planning (`_plan_task_assignment`)**
-
-`WorldSystem.step()` asks every sector for its power demand *before* calling any sector's `step()`. Since a robot's power demand depends on its currently assigned mode, task assignment has to happen during `get_power_demand()` rather than at the top of `step()` — otherwise the demand reported for this step's power allocation would reflect last step's assignment instead of the one that's about to run.
-
-`_plan_task_assignment()` is idempotent per model step (guarded by `model.steps`), so it's safe to call from both `get_power_demand()` and `step()`: the real planning happens once, during whichever is called first (normally `get_power_demand()`), and `step()`'s call becomes a no-op unless the sector is stepped standalone (e.g. in tests).
-
-**C. Task Assignment (`_assign_agents_to_tasks`)**
-
-With a prioritized, weighted task list, the sector splits its fleet across tasks and runs them in priority order:
-*   **Proportional slots (`_allocate_task_slots`):** The number of robots given to each task is proportional to its share of total deficiency, using the largest-remainder method so slot counts are whole numbers that always sum to the robot count. A task with twice the deficiency of another gets roughly twice the robots, instead of capping at one robot regardless of urgency.
-*   **Capability matching:** Robots are only assigned to a task if the task's ISRU mode is in that robot's `config.isru_modes` list. A robot incapable of the most urgent task is left available for the next one down the priority list rather than being force-assigned (or skipped entirely).
-*   **Priority-ordered execution:** The order robots are assigned in is recorded as the step's execution order. `step()` iterates robots in that order rather than raw fleet order, so if allocated power falls short of total demand, it's the lowest-priority task's robots that go unpowered first.
-
-**D. Resource Request Fulfillment (`_process_buffered_resource_requests`)**
-
-The sector manages an incoming queue of `ResourceRequest` events from other sectors.
-*   It checks if the current stock is sufficient to fulfill a pending request, tracking a per-resource running balance for the pass so multiple requests for the same resource in one step are checked against each other, not all against the same un-decremented stock (which could otherwise let combined requests exceed what's actually on hand).
-*   If sufficient, it creates a `StockFlow` transaction to deduct the resource from its inventory and allocate it to the requesting sector. An event is then published to notify the recipient.
-*   If not, the request remains in the queue to be re-evaluated in the next step.
-
-**E. Probabilistic Throttling & Operation**
-
-When executing the step, the sector can be throttled by the `PolicyEngine`.
-*   For each robot, a random number is checked against the `robot_throttle` factor. If the number is less than the factor, the robot is marked as `THROTTLED` and skips its operation for that step.
-*   If a robot is not throttled and has enough allocated power, it performs its operation, which generates a `StockFlow` object detailing the resources produced.
-
-**F. Atomic Stock Flow Processing (`process_all_stock_flows`)**
-
-At the end of the step, all `StockFlow` objects generated during the step (from robot operations and resource allocations) are processed in a single, atomic block. This guarantees that all additions and subtractions to the resource stocks are finalized before the next simulation step begins.
-
-## Equations
-
-**He-3 Generation:**
-The amount of Helium-3 generated $He3_{\text{output}}$ is calculated using a probabilistic concentration and the robot's throughput.
-
-```math
-C_{\text{He3}} = \text{random.triangular}(\text{min}_{\text{ppb}}, \text{mode}_{\text{ppb}}, \text{max}_{\text{ppb}})
+```mermaid
+flowchart TD
+    A[Compare stocks with minimum targets] --> B[Divide robot slots by deficiency]
+    B --> C[Assign capable robots in task-priority order]
+    C --> D[Request energy for assigned modes]
+    D --> E[Reserve available stock for buffered requests]
+    E --> F{Sector active and allocation positive?}
+    F -- No --> G[Set robots inactive; defer queued inventory changes]
+    F -- Yes --> H[Visit robots in assignment order]
+    H --> I{Pass throttle draw and receive full energy?}
+    I -- Yes --> J[Produce resources; queue inventory changes]
+    I -- No --> K[Skip robot]
+    J --> L[After all robots, apply queued changes and notify recipients]
+    K --> L
 ```
 
-```math
-He3_{\text{output}} = (\text{Throughput}_{\text{tons}} \times 1000) \times (C_{\text{He3}} \times 10^{-9}) \times \eta_{\text{efficiency}}
-```
+## Stock targets and task priorities
 
-Where:
-*   $C_{\text{He3}}$ is the randomly determined concentration in parts-per-billion for that step.
-*   $\text{Throughput}_{\text{tons}}$ is the mass of regolith the robot can process per step.
+### Description and logic
 
-**Robot Slot Allocation:**
-Each task's share of the fleet is proportional to its share of total deficiency across all deficient tasks:
+A task is eligible when its primary output has a stock target and current stock is below the minimum. Rank eligible tasks by absolute deficiency. All robots remain inactive when no task is deficient. The upper target is stored and validated but does not control scheduling or cap production.
 
-```math
-\text{Slots}_{\text{raw}} = \frac{\text{Deficiency}_{\text{task}}}{\sum \text{Deficiency}} \times \text{Robots}_{\text{total}}
-```
+Planning uses current physical stock before this step's request deductions. Outstanding requests do not directly increase task priority, and tasks are not replanned after each allocation or production result.
 
-Each task gets `floor(Slots_raw)` robots; any robots left over (so the total adds up to `Robots_total`) go to the tasks with the largest fractional remainder, most urgent first.
+### Math
 
-## Metric Contributions
+For task $k$ with primary resource stock $S_k$ and minimum $m_k$:
 
-A sector can report configured metrics (e.g., dust coverage) without needing a bespoke code path per metric. `_create_metric_map()` reads each `isru_robots[].config.metric_contributions` entry and, for any entry whose `contribution_type` is `MetricContributionType.PREDEFINED` (`"predefined"`), multiplies its `contribution_value` by the number of currently `OPERATIONAL` robots. Contribution logic is skipped entirely (returns an empty map) if the sector has no configured ISRU robots, rather than assuming at least one config entry exists.
+$$
+d_k=\max(0,m_k-S_k).
+$$
 
-## Configuration Options
+Only tasks with $d_k>0$ enter the priority list, sorted by decreasing $d_k$. Deficiency compares absolute quantities rather than fractions of targets, production time, or economic importance.
 
-The sector is configured in the `world_system` JSON file, defining its robot fleet, initial stocks, and resource targets.
+### Configuration
 
-```json
-"manufacturing": {
-  "sector_name": "manufacturing",
-  "initial_stocks": {
-    "H2O_kg": 5.0,
-    "He3_kg": 10.0
-  },
-  "buffer_targets": {
-    "He3_kg": { "min": 20.0, "max": 300.0 },
-    "H2O_kg": { "min": 2.0, "max": 10.0 }
-  },
-  "custom_tasks": [
-    {
-      "name": "water",
-      "primary_output": "H2O_kg",
-      "isru_mode": "ICE_EXTRACTION"
-    }
-  ],
-  "isru_robots": [
-    {
-      "quantity": 4,
-      "config": {
-        "ice_extraction_power_kWh": 5.0,
-        "ice_extraction_output_kg": 20.0,
-        "regolith_extraction_power_kWh": 10.0,
-        "he3_extraction_power_kWh": 50.0
-      },
-      "metric_contributions": [
-        {
-          "metric_id": "IND-DUST-COV",
-          "contribution_type": "predefined",
-          "contribution_value": 0.01
-        }
-      ]
-    }
-  ]
-}
-```
+| Resource | Default minimum | Stored upper target |
+|---|---:|---:|
+| Helium-3 | 20 kg | 300 kg |
+| Water | 2 kg | 10 kg |
+| Regolith | 20 kg | 100 kg |
 
-`custom_tasks` entries override or add to the built-in `DEFAULT_TASKS` (`HE3`, `WATER`, `REGOLITH`) by task name; each needs a matching `TaskType` member and, for the sector to actually plan work for it, an `isru_mode` that some robot's `config.isru_modes` includes.
+Initial stocks default to zero. Target overrides require nonnegative bounds with minimum no greater than maximum; omitted bounds in an override default to zero and 100. Targets can be changed during a run.
 
-## TODO: Potential Improvements
+Task configuration can replace the primary output and operating mode of the three recognized task categories. It cannot introduce an arbitrary new task category or production process. A valid assignment also requires that the robot support the selected mode. Changing a task's primary-output label does not change what that operating mode actually produces.
 
-*   **[ ] Implement Electrolysis:** Add an `ELECTROLYSIS` task and ISRU mode consuming `H2O_kg` and power to produce `H2_kg` and `O2_kg`.
-*   **[ ] Add Resource Consumption for Extraction:** The `ICE_EXTRACTION` and `REGOLITH_EXTRACTION` modes currently create resources from nothing. They should consume a base resource (e.g., "Raw_Regolith") to be more realistic.
-*   **[ ] Implement Metal Production:** Add a `METAL` task and ISRU mode processing `FeTiO3_kg` (Ilmenite) to produce `Fe_kg`, `Ti_kg`, and `O2_kg`.
-*   **[ ] Add Dynamic Fleet Expansion:** The sector should listen for `module_completed` events for `ISRU_Robot_EQ` to dynamically add new robots to its fleet.
-*   **[ ] Consider Robot Specialization:** Task assignment now splits robots proportionally by deficiency and matches ISRU mode capability, but doesn't yet account for per-robot efficiency differences when choosing which capable robot to assign.
+## Fleet assignment
+
+### Description and logic
+
+Divide the fleet into whole-number task slots proportional to deficiencies. Allocate remaining slots to the largest fractional remainders, breaking ties in task-priority order. Visit tasks in priority order and assign the first available robots capable of each mode.
+
+Capability matching occurs after slot allocation. Unfillable slots are not redistributed, so some robots can remain idle while resources are deficient. The resulting execution order places assigned robots by task priority, followed by unassigned robots.
+
+### Math
+
+For $N$ robots and total deficiency $D=\sum_kd_k>0$:
+
+$$
+x_k=N\frac{d_k}{D},\qquad n_k^{(0)}=\lfloor x_k\rfloor,
+\qquad R=N-\sum_kn_k^{(0)}.
+$$
+
+Add one slot to each of the $R$ largest fractional remainders. The resulting slot counts satisfy:
+
+$$
+\sum_kn_k=N,\qquad 0\leq N_{k,\mathrm{assigned}}\leq n_k.
+$$
+
+For four robots and deficiencies of 20 and 10 kg, the raw shares are $8/3$ and $4/3$, giving three and one slots after rounding.
+
+### Configuration
+
+The fleet is empty unless configured; each robot entry defaults to one unit. Robots support all three production modes by default. Capability lists restrict assignments, but efficiency differences and travel or switching costs do not affect robot selection. Completed construction does not automatically expand this fleet.
+
+## Energy gating and activity restriction
+
+### Description and logic
+
+A robot skips its operation with the configured throttle probability. Otherwise, it operates only if the remaining sector allocation covers its full mode demand. A skipped or underpowered robot consumes no energy; remaining energy can serve later robots. Priority therefore determines first access to energy, but a later, less demanding task may still run when an earlier one cannot.
+
+Energy demand is calculated before throttle draws, so requested energy can exceed realized consumption. Inactive sectors request zero. A sector with no allocated energy also performs no production.
+
+### Math
+
+For mode demand $p_i$, hours per step $\Delta h$, throttle $\theta$, and remaining energy $E_i$:
+
+$$
+e_i=p_i\Delta h,
+\qquad z_i\sim\operatorname{Bernoulli}(1-\theta),
+$$
+
+$$
+u_i=z_i\,\mathbf{1}[e_i>0\text{ and }E_i\geq e_i],
+\qquad E_{i+1}=E_i-u_i e_i.
+$$
+
+The equations describe active production modes with positive demand. Dispatch quantities are interpreted as kWh per step, consistent with [Energy Sector](energy_sector.md), despite mixed power and energy labels in the model.
+
+### Configuration
+
+| Setting | Default | Behavior |
+|---|---:|---|
+| Water mode demand | 5 | Multiplied by hours per step |
+| Regolith mode demand | 10 | Multiplied by hours per step |
+| Helium-3 mode demand | 50 | Multiplied by hours per step |
+| Robot throttle | 0 | Probability in $[0,1]$; ordinary updates are clamped |
+| General robot maximum demand | 65 | Stored but does not cap mode demands |
+| Sector state | Active | Inactive state suppresses production |
+
+Dust policy supplies activity restrictions; its decision rule is defined in [Environmental Policies](../policies/environmental_policies.md). A saved throttle is restored without the ordinary clamping step, so saved values should also remain in range.
+
+## Resource production
+
+### Description and logic
+
+Each successful operation adds the mode's output to a pending inventory change. Water and regolith output are fixed quantities scaled by efficiency. Helium-3 output depends on processed mass and a newly sampled concentration.
+
+All three modes currently generate resources without consuming feedstock stocks. Helium-3 recovery does not deduct stored regolith. There is no deposit depletion, thermal processing model, coproduct recovery, electrolysis, or metal production.
+
+### Math
+
+For efficiency $\eta$ and configured extraction quantities $w$ and $r$:
+
+$$
+Y_{\mathrm{water}}=w\eta,
+\qquad Y_{\mathrm{regolith}}=r\eta.
+$$
+
+For helium-3 concentration bounds $c_{\min}$ and $c_{\max}$ in parts per billion by mass:
+
+$$
+c\sim\operatorname{Triangular}\left(c_{\min},\frac{c_{\min}+c_{\max}}{2},c_{\max}\right),
+$$
+
+$$
+Y_{\mathrm{He3}}=(1000q\Delta h)\,c\,10^{-9}\eta,
+$$
+
+where $q$ is the configured processing-throughput value, interpreted as tonnes per hour because the model multiplies it by step duration. Output is in kilograms.
+
+### Configuration
+
+| Setting | Default |
+|---|---:|
+| Water output before efficiency | 20 kg per successful operation |
+| Regolith output before efficiency | 100 kg per successful operation |
+| Helium-3 processing throughput $q$ | 100 tonnes per hour under current scaling |
+| Efficiency $\eta$ | 0.9; must satisfy $0<\eta\leq1$ |
+| Helium-3 concentration range | 3–8 ppb, from environment resource settings |
+| Concentration mode | Midpoint of the configured range |
+
+Use nonnegative production quantities and valid concentration bounds with $c_{\min}<c_{\max}$. The midpoint distribution is a scenario assumption, not a fitted lunar-site distribution.
+
+Water and regolith output are **not** scaled by step duration, while energy demand and helium-3 throughput are. Changing step length therefore changes water and regolith production per simulated hour. At a one-hour step, default outputs are 18 kg water, 90 kg regolith, and an expected 0.000495 kg helium-3 per respective successful operation.
+
+## Resource requests and inventory updates
+
+### Description and logic
+
+Requests require a resource identifier and a positive amount. Process them in stored order using a running available balance for each resource. Fulfill a request only in full; an unfilled request remains queued, and a later smaller request may still be served. Newly produced material is unavailable to these checks until a subsequent step.
+
+Accepted requests queue a stock deduction and recipient notification. After production, apply pending deductions and additions in sequence, then send the associated notifications. Inventory updates are grouped under a lock, but they are not a rollback-capable transaction.
+
+### Math
+
+For request $j$ of quantity $q_j$ and available balance $V_k$:
+
+$$
+a_j=\begin{cases}q_j,&V_k\geq q_j,\\0,&V_k<q_j,\end{cases}
+\qquad V_k^{+}=V_k-a_j.
+$$
+
+For each pending flow $f$, with deduction $c_{k,f}$ and production $g_{k,f}$:
+
+$$
+S_k^{(f+1)}=\max(0,S_k^{(f)}-c_{k,f})+g_{k,f}.
+$$
+
+Allocated amounts are included in deductions and must not be subtracted twice. Clipping prevents negative stock but does not itself prove conservation when queued deductions exceed available stock.
+
+### Configuration and limits
+
+There are no partial deliveries, request priorities, expiration times, or automatic demand-driven target increases. Stock inspection returns a copy without allocating resources.
+
+If the sector is inactive or receives no energy, request checks still occur, but the update exits before applying pending flows. Accepted allocations can remain uncommitted across steps. Later request checks do not reserve against those older pending flows, so repeated unpowered updates can overcommit stock. The current document therefore does not claim guaranteed atomic allocation or exact conservation under that condition.
+
+## Metrics and restoration
+
+### Description, math, and configuration
+
+Reports include stocks, requested and consumed energy, operational robot counts, sector state, throttle, outstanding requests, and configured metric contributions. For a predefined contribution coefficient $v_m$:
+
+$$
+M_m=v_mN_{\mathrm{operational}}.
+$$
+
+Contribution definitions come only from the first configured robot group and apply to all operational robots. They are not evaluated separately by robot type or scaled by step duration; no configured fleet produces no contributions.
+
+Saved state can restore stocks, status, throttle, and valid outstanding requests. If the saved fleet count is larger, additional robots use the first configured robot type; smaller saved counts do not shrink the fleet. Pending inventory flows and random-generator states are not included in these sector metrics, so restoration does not guarantee exact continuation or recovery of accepted but uncommitted allocations.
+
+## References
+
+1. NASA. [Overview: In-Situ Resource Utilization](https://www.nasa.gov/overview-in-situ-resource-utilization/). Context for obtaining useful commodities from local space resources; not a specification of the simulation's production rules.
+2. NASA Technical Reports Server (2021). [Lunar Helium-3: Mining Concepts, Extraction Research, and Potential ISRU Synergies](https://ntrs.nasa.gov/citations/20210012628). Research on regolith excavation, processing, concentration, and volatile recovery. Proxima does not implement the mining-system design or establish its performance through this reference.

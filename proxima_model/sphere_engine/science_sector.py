@@ -16,6 +16,42 @@ import logging
 import math
 
 
+class ScienceLedger:
+    """
+    Typed per-domain science accumulation with decay (architecture §8.1):
+
+        S_{d,t} = (1 - delta_d) * S_{d,t-1} + eta_d * P_{d,t}
+
+    `P_{d,t}` is the science actually produced by domain d's rovers this step
+    (passed to `ingest`). A domain not present in `domain_configs` gets
+    delta_d=0.0, eta_d=1.0 - pure accumulation, matching pre-Increment-2
+    behavior for the default "general" domain.
+    """
+
+    def __init__(self, domain_configs: Dict[str, Dict[str, float]] = None):
+        self._domain_configs = domain_configs or {}
+        self._values: Dict[str, float] = {}
+
+    def _decay_rate(self, domain: str) -> float:
+        return float(self._domain_configs.get(domain, {}).get("decay_rate", 0.0))
+
+    def _efficiency(self, domain: str) -> float:
+        return float(self._domain_configs.get(domain, {}).get("efficiency", 1.0))
+
+    def ingest(self, production_by_domain: Dict[str, float]) -> Dict[str, float]:
+        """Advance every known domain (existing or newly produced) by one step."""
+        domains = set(self._values) | set(production_by_domain)
+        for domain in domains:
+            previous = self._values.get(domain, 0.0)
+            produced = production_by_domain.get(domain, 0.0)
+            self._values[domain] = (1.0 - self._decay_rate(domain)) * previous + self._efficiency(domain) * produced
+        return self.values
+
+    @property
+    def values(self) -> Dict[str, float]:
+        return dict(self._values)
+
+
 @dataclass
 class ScienceSectorConfig:
     """Scalar configuration for the science sector."""
@@ -47,6 +83,9 @@ class ScienceSectorConfig:
     availability_factor_a: float = 1.0  # Reliability factor (1.0 = perfect reliability)
     utilization_factor_u: float = 1.0  # Utilization factor (power/crew/comms limitations)
 
+    # Protected fraction of rovers exempt from the dust throttle (architecture §7.1, §8.1)
+    protected_fraction: float = 0.0
+
 
 logger_science = logging.getLogger(__name__)
 
@@ -74,6 +113,7 @@ class ScienceSector:
                 config_kwargs[field_name] = config[field_name]
         self._config = ScienceSectorConfig(**config_kwargs)
         self.science_rovers = []
+        self.ledger = ScienceLedger(config.get("science_domains", {}))
 
         # Growth rate tracking - runtime state, not config
         self.science_history = []  # Store (step, science_rate) tuples
@@ -175,6 +215,21 @@ class ScienceSector:
         """Set throttle factor for probabilistic rover operation (0.0 to 1.0)."""
 
         self._config.throttle_factor = max(0.0, min(1.0, throttle_value))  # Clamp to 0-1
+
+    def set_protected_fraction(self, fraction: float) -> None:
+        """
+        Mark a fraction of rovers as protected from the dust throttle draw
+        (architecture §7.1, §8.1). Selection is deterministic by rover index,
+        so repeated calls with the same fraction and rover count are idempotent.
+        Default fraction (0.0, never called) leaves every rover unprotected,
+        preserving pre-Increment-2 throttle behavior exactly.
+        """
+
+        fraction = max(0.0, min(1.0, fraction))
+        self._config.protected_fraction = fraction
+        protected_count = round(fraction * len(self.science_rovers))
+        for index, rover in enumerate(self.science_rovers):
+            rover.protected = index < protected_count
 
     def get_power_demand(self) -> float:
         """
@@ -380,9 +435,13 @@ class ScienceSector:
         total_power_used = 0.0
 
         # Decide throttling first so a throttled rover never ties up a power share.
+        # Protected rovers (set via set_protected_fraction) skip the draw entirely;
+        # with no rover ever protected (the default), this is bit-identical to the
+        # pre-Increment-2 draw.
         active_rovers = []
         for rover in self.science_rovers:
-            if random.random() < self._config.throttle_factor:
+            throttled = (not rover.protected) and (random.random() < self._config.throttle_factor)
+            if throttled:
                 rover.status = RoverStatus.THROTTLED
             else:
                 active_rovers.append(rover)
@@ -397,15 +456,22 @@ class ScienceSector:
         }
         allocations = self._fair_share(demands, available_power)
 
+        production_by_domain: Dict[str, float] = {}
         for rover in active_rovers:
             rover_power = allocations.get(rover, 0.0)
             power_used, science_generated = rover.step(rover_power)
 
             total_power_used += power_used
             self.step_science_generated += science_generated
+            production_by_domain[rover.science_domain] = (
+                production_by_domain.get(rover.science_domain, 0.0) + science_generated
+            )
 
         # Update cumulative science
         self._config.total_science_cumulative += self.step_science_generated
+
+        # Advance the per-domain science ledger (architecture §8.1)
+        self.ledger.ingest(production_by_domain)
 
         # Track science production rate history
         self.science_history.append((self.model.steps, self.step_science_generated))
@@ -468,4 +534,5 @@ class ScienceSector:
             "p_eff": self.nominal_productivity_p
             * self._config.availability_factor_a
             * self._config.utilization_factor_u,
+            "science_by_domain": self.ledger.values,
         }

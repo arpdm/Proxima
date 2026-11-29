@@ -1,259 +1,186 @@
-# Problem Background
-## Objective
-The objective of **World System Beta** is to create a clean-slate base world system that humans are in the process of building on the Moon. It is a perfect test ground to compare against **World System Alpha**, which represents an idealized version of the world system on Earth.  
+# World System Beta Architecture
 
-Throughout the development of World System Beta, the following objectives are to be met:
+## Overview
 
-- Establish the foundation of World System Beta using **Agent-Based Modeling (ABM)** and **Discrete Event Simulations (DES)** to model dynamic interactions, emergent behaviors, and systemic dependencies.
-- Validate baseline performance and expose vulnerabilities, using structured experiments to evaluate system behavior under defined policies.
-- Optimize internal flows and feedbacks using both system dynamics and learned control models.
-- Enable adaptation, resilience, and decentralized intelligence.
-- Compare system performance before and after adaptive logic integration.
-- Consolidate adaptive and control-informed policies into a reusable governance layer.
-- Introduce socio-political dimensions.
-- Map how robust adaptive policies are to variable conditions.
-- Explore how external policies influence internal system behavior.
-- Codify adaptive policies and export them to World System Alpha.
+World System Beta is a lunar-base simulation for examining how resource production, energy, logistics, construction, science, and environmental restrictions interact. It supports experiments on operational policies and provides a test setting for comparison with the Earth-oriented World System Alpha. It does not yet simulate a complete human settlement or demonstrate transferable governance policies.
 
-## Constraints
-The initial world system Beta is constrained to plans and operations defined as part of Artemis program. This is to provide a controlled environment that has some realistic odds of success.
+NASA's Moon to Mars architecture provides context for the combination of science, transportation, infrastructure, and operations [1]. Beta's generic components and simplified physics are not an implementation of an approved Artemis mission plan. Model-description research supports separating purpose, initialization, scheduling, and submodels [2]; the structure below follows those concerns without claiming external validation.
 
-# Functional Description
-## Simulation Functions and Capabilities
+## Logical View
 
-This section defines the simulation’s functional contract—what **Proxima** can do and how it is organized. It specifies core agent behavior (operational modes, task/telemetry interfaces, lifetime and health), describes how parametric world-system goals are injected and updated at runtime, and explains how sectors translate those goals into priority-weighted schedules and assignments under real-world constraints (power, comms, spares, safety). It also outlines closed-loop adaptation (recomputing priorities from observed state and goal deviation) and the provenance requirements for traceability (versioned goals, derived priorities, and scheduling decisions). Detailed algorithms and implementation choices appear in later sections; this section focuses on roles, interfaces, and capabilities.
+### System boundaries and responsibilities
 
----
+**Description and logic.** Components perform local operations; sectors allocate work and manage inventories; the world system coordinates updates; evaluation compares performance with goals; policies change selected controls. A run controller manages execution and persistence, while the dashboard presents results and submits run commands.
 
-### Core Agent Functions
-
-- **Operational modes:** Each agent implements one or more mutually exclusive operational modes (e.g., idle, active, maintenance, fault-handling). At any time, exactly one mode is active; mode transitions follow defined preconditions and safety checks.  
-- **Mode control vs. goals:** Agents are goal-agnostic—they do not store or reason about global world-system goals or priorities. Mode changes are commanded by their sector’s scheduler/policy layer, which interprets goals and translates them into local assignments.  
-- **Task interface:** Agents receive tasks with inputs, required resources, and acceptance criteria; they return status, outputs, and telemetry (including health and consumption metrics).  
-- **Lifetime & health:** Each agent has a lifetime and health state (e.g., age, wear, fault counters). End-of-life or degraded health triggers policy-driven actions (derating, maintenance, swap-out, retirement).  
-
----
-
-### Goals Injections and Updates
-
-- **Parametric goals:** World-system goals are expressed in parametric form (metric, target/bounds, horizon, weight), enabling versioning, comparison, and optimization.  
-- **External updates:** Authorized external actors (human or supervisory policy engine) may inject new goals or modify existing ones at runtime. All changes are timestamped, versioned, and auditable.  
-- **Goal interpretation:** The world system translates global goals into sector-level policies.
-- **Scheduling & assignment:** Each sector applies uses the applied policies to meet the goals to assign concrete tasks to its agents.
-- **Closed-loop adaptation:** Sectors periodically recompute priorities based on goal deviation and performance. Policies may adapt automatically (auto-mode) or be updated manually (manual-mode) with immediate effect.  
-
----
-
-### System Performance Monitoring Against Goals
-
-System performance is continuously monitored by the **Evaluation Engine** at each simulation step. The engine aggregates metric contributions from all active sectors to maintain a live state of system-wide performance indicators. These indicators are then compared against predefined **Performance Goals** to calculate a normalized score (0.0 to 1.0) and determine a status (e.g., "within" or "outside" limits). The resulting `EvaluationResult`, containing all metrics, scores, and statuses, provides a comprehensive, data-driven snapshot of goal attainment that informs the `Policy Engine` and other adaptive systems.
-
----
-
-### Growth
-*(Content TBD)*
-
----
-
-### Policy Injection
-*(Content TBD)*
-
----
-
-### Event Scenario Injections
-*(Content TBD)*
-
----
-
-### Advancement
-
-This section defines how the world system progresses through stages using explicit stage profiles (preconditions, postconditions, unlocks, and evaluation rules). Progress is data-driven: if civilization behavior deviates (better or worse), advancement accelerates or slows accordingly.
-
-- **Stage profile:**  
-  - *Preconditions:* Required metrics, resource levels, or events to enter.  
-  - *Postconditions:* Verification tests to complete.  
-  - *Unlocks:* Capabilities/technologies enabled at entry.  
-  - *Goals & weights:* (Re)parameterized system goals active during the stage.  
-  - *Evaluation metrics:* Positive/negative contribution measures and thresholds.  
-
-- **Advancement logic (high level):**  
-  - Compute a progress index from goal attainment and contributions (credits/debits).  
-  - When preconditions are satisfied, transition to the next stage.  
-  - On transition, apply unlocks, reset/retune goals, and recompute priorities across sectors.  
-
-- **Effects at each new stage:**  
-  - Technology unlock: New agents, modes, or processes become available.  
-  - Contribution tracking: Positive and negative impacts are logged against stage metrics for audit and learning.  
-  - Goal setting: Stage-specific goals (targets, horizons, weights) are activated.  
-  - Evaluation: The system scores net progress from tracked contributions toward active goals.  
-
-- **Policy adaptation:**  
-  - Model Predictive Control (MPC) or Reinforcement Learning (RL) updates policy parameters to reduce goal deviation under constraints.  
-  - Adaptation runs on a defined cadence or at stage gates; changes are versioned and traceable.  
-
-- **Operator overrides:**  
-  - Goals and policy parameters can be adjusted from the dashboard; changes are timestamped, versioned, and auditable.  
-
-- **Resume after changes:**  
-  - The simulation uses checkpointing. When code, policies, or goals change, it resumes from the latest checkpoint to preserve continuity and enable A/B comparisons.  
-
----
-
-### Adaptation
-*(Content TBD)*
-
-
-## World System Goals and Policy Definitions
-
-This section defines the contract between strategy and execution in Proxima. It specifies how high-level goals are declared, governed, and prioritized, and how policies translate those goals into actionable guidance for sectors and agents. Detailed goals, policies and metrics are defined in \([Goals and Policies Spreadsheet Document](https://docs.google.com/spreadsheets/d/1DJ1qMmEId6VD6TH9aABLoQtjdzCsc1FVIo08yIPi0ic/edit?gid=808380489#gid=808380489)).
-
-
-![Reverse Policy Flow](resources/reverse_policy_flow.png)
-
-Figure 1 Reverse Policy Flow
-
-Proxima adopts a goal-first, policy-from-data loop rather than traditional hand-crafted policy design. We declare high-level goals, run the world system, and let reinforcement learning search the control space to discover policies that meet those goals under constraints. From the resulting trajectories, we perform system identification and policy distillation to extract compact, human-readable policy equations (e.g., parametric rules or MPC-compatible forms), then re-insert and test those policies in simulation for stability, safety, and performance. This approach leverages RL’s ability to find non-obvious strategies in complex, coupled environments, while ending with interpretable, auditable policies suitable for governance and deployment.
-
-Success hinges on good engineering: clear rewards tied to goals (with constraints handled via safe/constrained RL), sufficient exploration, and a high-fidelity simulation with domain randomization to avoid overfitting. Identification should use sparse/structured methods (e.g., SINDy/Koopman/neural ODEs) on well-designed state–action datasets to ensure the extracted equations are identifiable and robust. Policies are then validated via A/B testing, sensitivity analysis, and, where appropriate, MPC wrappers or formal checks. With these guardrails, the reverse pipeline is not only feasible—it gives you adaptive performance with traceable, simplified policies that align with Proxima’s audit and advancement framework.
-
-
-# Structural Architecture
-
-![Model Component Diagram](resources/Model_Component_Diagram.jpg)
-
-Figure 2 Proxima Model Component Diagram
-
-## Proxima DB:
-Thin MongoDB wrapper that manages configuration/state documents (environments, component templates, world systems, policies, goals, events, experiments) and a time-series simulation log. Provides CRUD helpers, JSON import/export, and a simple CLI for dump/restore.
-
-## Proxima UI Engine
-Dash-based dashboard that reads simulation logs, flattens sector metrics for plotting, builds sector summary tables, and sends control commands by inserting into MongoDB command collections.
-
-## World System Builder
-Assembles a complete world system configuration from DB documents by resolving templates and composing per-sector agent configs; also loads goals and computes combined sector priorities for downstream scheduling and power allocation.
-
-## World System
-Mesa Model orchestrator that initializes sectors, computes goal-weighted allocations, dispatches power/priorities to sectors each step, and aggregates sector metrics into a unified model metrics structure. Also owns `EnvironmentDynamics` (see [Dynamics](#dynamics) below), constructed behind a `technosphere_enabled` config flag.
-
-## Proxima Runner
-Simulation loop controller that builds the config, instantiates World System, runs continuous or limited steps, processes DB-driven commands (startup/runtime), and logs sector metrics plus runner state each step.
-
-
-![Proxima Model Operation Flow](resources/Simulation_Flow_CONOPS.jpg)
-
-Figure 3 Proxima Model Operation Flow
-
-## Evaluation Engine
-Provides centralized metric evaluation, scoring, and performance tracking. Decoupled from WorldSystem for better separation of concerns.
-
-## Policy Engine
-
-Extensible policy engine that centralizes scoring and applies operational policies to the simulation world. Manages dynamic throttling and other adaptive behaviors based on world system metrics.
-
-- **Policy Protocol:** Interface for pluggable policies
-- **PolicyEngine:** Central manager for policy registration and application
-- **Built-in Policies:** Currently registered — `DustCoverageThrottlePolicy` (dust-driven throttling of science/manufacturing) and `ScienceGrowthUtilizationPolicy` (utilization-gated rover growth); see [Policy Engine](./policies/policy_engine.md) for the full registry and how to add new policies.
-
-## Sectors
-
-For creating a new sector, refer to [World System](./sectors/world_system.md) documentation.
-
-| Sector                        | Documentation Link                                                      |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Construction Sector           | [View Documentation](./sectors/construction_sector.md)                  |
-| Energy Sector                 | [View Documentation](./sectors/energy_sector.md)                        |
-| Equipment Manufacturing Sector| [View Documentation](./sectors/equipment_manufacturing_sector.md)       |
-| Manufacturing Sector          | [View Documentation](./sectors/manufacturing_sector.md)                 |
-| Science Sector                | [View Documentation](./sectors/science_sector.md)                       |
-| Transportation Sector         | [View Documentation](./sectors/transportation_sector.md)                |
-
-
-# Dynamical Architecture
-
-This section covers the dynamical aspects of the world system. The dynamics might be world system equations identified as a result of policy flow and system identification, or may be equations used for various world system functional operations.
-
-For each scenario, the dynamics are assessed against Proxima Model equations with hollistic view defined in the [Exploring the Long Future and Survival of Human Civilization](Exploring_the_Long_Future_and_Survival_of_Human_Civilization.pdf)
-
-## Dynamics 
-
-### Environment Dynamics
-
-`EnvironmentDynamics` (`proxima_model/world_system/environment_dynamics.py`) is a
-standalone supporting model, orchestrated by `WorldSystem` but independent of
-sector stepping. It holds one small per-factor model per environmental metric
-(e.g. `DustDynamics` for `IND-DUST-COV`) and dispatches `step()`/`values` across
-all of them. Adding a new environmental factor (e.g. thermal) means writing a
-new model class and registering it in `MODEL_TYPES` — no changes to existing
-models, the orchestrator, or callers.
-
-`DustDynamics` implements a linear decay/removal/generation balance:
-
-```math
-D_{t+1} = \text{clip}\left[(1 - \lambda - \rho) \cdot D_t + G,\ 0,\ 1\right]
+```mermaid
+flowchart TD
+    C[Scenario, experiment, environment, and component definitions] --> B[Configuration preparation]
+    B --> W[World system]
+    R[Run controller] --> W
+    W --> E[Energy dispatch]
+    E --> S[Sector activity and component operations]
+    S --> V[Performance aggregation and environmental update]
+    G[Performance goals] --> V
+    V --> P[Policy decisions]
+    P --> S
+    V --> L[Recorded observations]
+    L --> U[Dashboard and analysis]
+    U --> R
 ```
 
-- $\lambda$ (`decay_rate`): passive per-step decay, sourced from the existing
-  `dust_decay_per_step` config value.
-- $\rho$ (`removal_rate`): active removal/mitigation term; `0.0` until a
-  mitigation capability exists to drive it.
-- $G$ (`generation`): per-step input, supplied from aggregated sector metric
-  contributions already applied by `EvaluationEngine`.
+**Math.** At the architectural level, let $x_t$ contain inventories, component states, mission progress, and retained performance state; $u_t$ contain controls; and $\xi_t$ represent random draws:
 
-`WorldSystem` constructs an `EnvironmentDynamics` instance only when
-`technosphere_enabled=True` in config; `EvaluationEngine.evaluate()` uses it in
-place of the legacy flat dust-decay subtraction (`D - lambda`) when provided.
-The two paths are **not numerically equivalent** once dust is nonzero — the
-legacy path is a flat subtraction with no equilibrium concept, while this model
-is a proportional balance — so the flag defaults to `False` to keep existing
-runs bit-identical for a fixed seed. See [Environmental Policies](./policies/environmental_policies.md)
-for how the Dust Coverage Throttle Policy relates to this model.
+$$
+x_{t+1}=F(x_t,u_t,\xi_t;c),
+\qquad y_t=H(x_t;c),
+\qquad u_{t+1}=\Pi(y_t,x_t;c).
+$$
 
-# Policies
+Here $c$ is scenario configuration. These expressions identify responsibilities rather than prescribe a new transition algorithm. Sector execution and event effects occur sequentially within each step; the precise observation and policy timing is defined in [World System Orchestration](sectors/world_system.md).
 
-The simulation includes an adaptive **Policy Engine** that applies operational policies based on real-time system performance. These policies can dynamically adjust sector parameters to mitigate risks or optimize for specific goals.
+**Configuration.** Scenario inputs select component populations, resource and battery states, production assumptions, goals, environmental mode, and step duration. There is no universal component health, lifetime, maintenance, or retirement model. Each component has only the operational states described in its sector document.
 
-| Policy Category          | Documentation Link                                         |
-| ------------------------ | -------------------------------------------------------    |
-| Environmental Policies   | [View Environmental Policies](./policies/environmental_policies.md) |
-| Science Policies         | [View Science Policies](./policies/science_policies.md)    |
-| Manufacturing Policies   |                                                            |
-| Economic Policies        |                                                            |
+### Goals and performance evaluation
 
-# Proxima Capabilities
+**Description and logic.** Goals specify a metric, target, direction, and weight. Evaluation adds explicit sector contributions to retained performance values, applies environmental dynamics, then calculates individual scores and target status. Arbitrary sector telemetry is not automatically converted into a performance indicator.
 
-## Phases
+**Math.** For metric $j$, sector contribution $\Delta_{s,j,t}$, and retained value $v_{j,t}$:
 
-With each phase/component, the world system will have:
+$$
+\widetilde v_{j,t+1}=v_{j,t}+\sum_s\Delta_{s,j,t}.
+$$
 
-1. Define physical architecture
-2. Define functions to be performed
-3. Perform studies on existing function on Earth  
-   a. What is working  
-   b. What is not working  
-   c. Historical patterns  
-   d. Distilled complexity science concepts
-4. Define goals against which world system performance will be measured.
-5. Define policies based on goals and historical patterns.
-6. Define Dynamics of the system
-7. Run system identification. Match with world system mathematical models and update. Use Reduced Order Models (ROMs)
-8. List all assumptions and simplifications
-9. Define measures of performance
-10. Define world system characteristics to monitor
-11. Perform sensitivity analysis
-12. Apply adaptive policy control and re-enforcement learning.
+Environmental processing transforms this intermediate value where applicable. For an evaluated value $v$, target $T$, and a minimize goal with zero-score baseline $B>T$:
 
-# Appendix A: Tools and Techniques
+$$
+q_{\min}(v)=
+\begin{cases}
+1,&v\leq T,\\
+1-\dfrac{v-T}{B-T},&T<v<B,\\
+0,&v\geq B.
+\end{cases}
+$$
 
-| Tool | Use Case | 
-| ---- | -------- | 
-| Mesa 3.0 | | 
-| SimPy | | 
-| Plotly \| Dash | |
+Without a supplied critical baseline, $B=2T$ for positive $T$, otherwise $B=1$. A baseline no greater than the target gives zero for any value above target.
 
--------------
+For a maximize goal with positive target:
 
-# REFERENCES
+$$
+q_{\max}(v)=\begin{cases}
+1,&v\geq T,\\
+v/T,&v<T.
+\end{cases}
+$$
 
-## ISRU EXTRACTION and PROCESSIGN
+For a nonpositive maximize target, the score is one when achieved and zero otherwise. The maximize rule does not clamp negative values, so the advertised zero-to-one range assumes nonnegative metric values. Target status depends directly on $v\leq T$ for minimize goals and $v\geq T$ for maximize goals. A metric without a goal has unknown status and no score.
 
-- https://spacenews.com/interlune-plans-to-gather-scarce-lunar-helium-3-for-quantum-computing-on-earth/ 
+**Configuration.** Metric definitions supply identifiers and units; goals supply targets and direction. When multiple goals refer to one metric, the last loaded goal governs its evaluation. Weights are stored but do not produce a global weighted objective or goal-weighted energy dispatch. The database configuration path forwards basic performance-goal settings but not every optional evaluation parameter, including critical baselines. Runtime goal versioning and audited goal injection are not established by the current run-command workflow.
+
+### Policy decisions and growth
+
+**Description and logic.** The default policy sequence applies dust-based activity restriction, then utilization-based science growth adjustment. Policies use evaluated or live sector information and can change controls or submit requests immediately. They do not rerun the activity interval that produced the measurements.
+
+**Math and configuration.** Policy equations, thresholds, activation settings, and ordering rules have one detailed home:
+
+| Responsibility | Definition |
+|---|---|
+| Policy coordination and error handling | [Policy Engine](policies/policy_engine.md) |
+| Dust restriction and target feasibility | [Environmental Policies](policies/environmental_policies.md) |
+| Science target selection and rover demand | [Science Policies](policies/science_policies.md) |
+
+Current growth requests additional science rovers through the construction pipeline. It is not a general optimizer for expanding all sectors. There is no active reinforcement-learning training loop, model-predictive optimization, or automatic policy distillation in the baseline execution path.
+
+## Physical View
+
+### Execution, data, and operator control
+
+**Description and logic.** Stored scenario records supply configuration. The run controller constructs the world, advances it, records observations, and handles operator commands. The dashboard reads results and issues commands through stored command records. The world owns sector coordination and a shared event channel; sectors own the meaning and processing of events.
+
+**Math.** With $n$ completed steps of duration $\Delta h$ hours:
+
+$$
+t_{\mathrm{simulated}}=n\Delta h.
+$$
+
+Wall-clock pacing between updates changes execution speed, not $\Delta h$ or the physical interval represented by a step.
+
+**Configuration.** Run controls include start, bounded or continuous execution, pause, resume, stop, and pacing changes. Repeated-run support records run identifiers, but this alone does not demonstrate statistically independent, identically initialized trials. Component, sector, and environment settings are prepared before world construction; changing a stored record does not imply an immediate live update.
+
+The live-run controller can restore the saved step counter and attach sector snapshots; test mode starts without those snapshots. Restoration is partial: sector-specific omitted state, evaluation history, and random-generator state prevent a general claim of exact checkpoint continuation. Recorded sector observations precede policy actions, so a saved observation need not include requests issued later in that cycle.
+
+### Sector boundaries
+
+| Sector | Main responsibility | Detailed logic, math, and configuration |
+|---|---|---|
+| Energy | Generation, storage, and demand allocation | [Energy Sector](sectors/energy_sector.md) |
+| Science | Rover operations and domain knowledge | [Science Sector](sectors/science_sector.md) |
+| Manufacturing | Water, regolith, and helium-3 production | [Manufacturing Sector](sectors/manufacturing_sector.md) |
+| Equipment manufacturing | Equipment inventory and resupply | [Equipment Manufacturing Sector](sectors/equipment_manufacturing_sector.md) |
+| Transportation | Fuel production assumptions and collection missions | [Transportation Sector](sectors/transportation_sector.md) |
+| Construction | Shell production and module assembly | [Construction Sector](sectors/construction_sector.md) |
+
+Energy allocations couple all operating sectors. Manufacturing supplies requested helium-3 to transportation; transportation returns equipment to inventory; equipment inventory supplies construction; construction delivers new science rovers. These connections do not establish a complete physical mass balance: several production rules omit feedstock consumption or external supply limits, as documented by their owners.
+
+## Dynamics
+
+### Environmental feedback
+
+**Description and logic.** Activity contributes to dust exposure; evaluation updates dust; policy restricts selected activities. Default zero removal means persistent residual deposition continues to accumulate. Throttling can slow accumulation but does not clean surfaces.
+
+**Math and configuration.** [Environmental Policies — Dust balance](policies/environmental_policies.md#dust-balance) defines both current balance modes, equations, coefficients, and stability conditions. Flat subtraction is the default; proportional loss is optional. They are not interchangeable. Active removal is currently zero.
+
+### Research feedback
+
+**Description and logic.** Rovers produce science by domain. Domain knowledge can depreciate, while cumulative raw science remains separate. Activity restriction lowers potential production; protecting rovers exempts them from the throttle draw but not battery constraints. The sector does not automatically select protection by bottleneck or activate technologies when knowledge crosses a threshold.
+
+**Math and configuration.** [Science Sector — Production and domain knowledge](sectors/science_sector.md#production-and-domain-knowledge) owns the accumulation equation, equilibrium conditions, and domain parameters. The protected-fleet mechanism defaults to no protection and requires explicit application. Neither a positive protected fraction nor an equilibrium estimate guarantees that an intended technology threshold will be reached.
+
+### Coupled operating constraints
+
+```mermaid
+flowchart LR
+    A[More science rovers] --> B[Potentially greater science production]
+    A --> C[Greater charging and equipment demand]
+    A --> D[Potentially greater dust contribution]
+    D --> E[Stronger activity restriction]
+    E --> F[Lower production and utilization]
+    F --> G[Reduced science growth target]
+    G --> H[Changed construction demand]
+    C --> H
+```
+
+These are implemented dependency directions, not guaranteed monotonic outcomes: batteries, stochastic activity, inventory, and mission delays affect realized behavior. A complete autonomous path from research to dust-removal technology remains a design extension.
+
+## Configuration and Data
+
+| Architectural choice | Current setting or limitation | Detailed owner |
+|---|---|---|
+| Time basis and sector order | Sequential steps; order affects event timing | [World System](sectors/world_system.md) |
+| Energy allocation | Proportional by default; max-min alternative | [Energy](sectors/energy_sector.md) |
+| Environmental balance | Flat subtraction by default; optional proportional mode | [Environmental Policies](policies/environmental_policies.md) |
+| Domain knowledge | Zero decay and unit conversion efficiency unless configured | [Science](sectors/science_sector.md) |
+| Performance goals | Per-metric targets and directions; no global weighted optimizer | Goals and performance evaluation above |
+| Resume | Saved step plus partial sector restoration in live runs | World System and individual sectors |
+| Reproducibility | Multiple random sources; a model seed alone is insufficient | [World System](sectors/world_system.md) |
+
+Configuration preparation does not forward every parameter supported by individual sectors. Availability through a direct scenario configuration must not be confused with availability through stored component records. Record the effective settings, step duration, initial state, sector order, and environmental mode when comparing experiments.
+
+## Decisions / Rationale
+
+The baseline separates local operation, coordination, evaluation, and control so their assumptions can be examined independently. Mathematical detail remains with the subsystem that owns it. Research references support context or methodology only unless a specific implemented equation is explicitly attributed and verified.
+
+| Design direction | Current boundary |
+|---|---|
+| Agent health, maintenance, and retirement | No shared lifecycle model |
+| Versioned goal and policy injection | Run commands exist; a complete audited update workflow is not established |
+| Stage advancement and technology unlocks | Domain knowledge exists; automatic advancement is not part of the baseline path |
+| Learned policy discovery and distillation | Proposed research workflow, not current operation |
+| Bottleneck-directed protected research | Protection mechanism exists; automatic selection is not active |
+| Transfer of policies to World System Alpha | Research objective, not a demonstrated result |
+
+Detailed proposed advancement and adaptation remain in [Technosphere Architecture](proxima_technosphere_architecture.md) and its [Implementation Master Plan](technosphere_implementation_master_plan.md). Their proposed mechanisms should be evaluated separately from baseline capabilities. Empty feature placeholders, duplicate diagrams, and speculative tool lists are omitted here.
+
+## References
+
+1. NASA (2024). [Moon to Mars Architecture: Executive Overview](https://www.nasa.gov/wp-content/uploads/2024/12/2024-architecture-executive-overview.pdf). Mission-architecture context for science, infrastructure, transportation, and operations; not certification of Beta's assumptions or Artemis conformity.
+2. Grimm, V., et al. (2020). [The ODD Protocol for Describing Agent-Based and Other Simulation Models: A Second Update to Improve Clarity, Replication, and Structural Realism](https://www.jasss.org/23/2/7.html). *JASSS*, 23(2), 7. Guidance on explicit model purpose, scheduling, initialization, and submodels.

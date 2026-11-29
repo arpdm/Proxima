@@ -1,322 +1,197 @@
-# Science Growth Doubling Policy
+# Science Policies
 
-## Overview
+Science growth policy selects a production target according to current rover utilization, then requests additional fleet capacity through a horizon-based planning rule. The utilization adjustment is enabled by default. A separate fixed-growth policy is available but is not in the initial policy roster.
 
-**Policy Goal:**  
-Double the total **science production rate** every 6 months, accounting for logistical lead time in rover manufacturing and deployment.
+NASA research on rover science planning supports combining forward planning with decisions informed by current operational and resource constraints [1]. It does not establish Proxima's utilization threshold, growth multiplier, or fleet expansion rate; these are scenario assumptions.
 
-This policy defines the algorithmic mechanism by which the system requests additional **Science Rovers** to maintain exponential growth in science output while respecting the one-month **build + shipping delay**.
+## Utilization-based growth selection
 
----
+### Description and logic
 
-## Core Formulation
+Compare the fraction of operational rovers with a threshold. Select the normal multiplier at or above the threshold and the reduced multiplier below it. Apply the selected multiplier and planning duration immediately to the fleet-demand calculation.
 
-Let:
+The reduced multiplier changes the target; it does not prohibit orders. Existing requests remain in the pipeline. Operational status reflects the latest activity interval, so power shortages and dust restrictions can affect the decision. The policy uses live fleet measurements rather than metric scores.
 
-- $S(t)$ = total science production rate (units / month)  
-- $S_0$ = initial science production rate at $t = 0$  
-- $R(t)$ = number of operational science rovers at time $t$  
-- $p_{\text{eff}}$ = effective productivity per rover (units / month / rover)  
-- $L$ = lead time for rover deployment (months)  
-- $H$ = planning horizon (months)  
-- $\beta$ = safety margin fraction ($0 \leq \beta \leq 0.3$)
+### Math
 
----
+Let $N$ be total rovers, $N_o$ operational rovers, $v$ measured utilization, and $v_{\min}$ the threshold:
 
-### Exponential Growth Target
+$$
+v=\begin{cases}
+N_o/N, & N>0,\\
+0, & N=0,
+\end{cases}
+\qquad
+b=\begin{cases}
+b_{\mathrm{normal}}, & v\geq v_{\min},\\
+b_{\mathrm{reduced}}, & v<v_{\min}.
+\end{cases}
+$$
 
-The policy enforces a **doubling every 6 months**:
-
-```math
-S_{\text{target}}(t) = S_0 \cdot 2^{\,t / 6}
-```
-
-For planning ahead by the lead time $H=L$:
-
-```math
-S_{\text{target}}(t+H) = S_0 \cdot 2^{\,(t + H)/6}
-```
-
----
-
-### Required Rover Count
-
-To meet the target rate, compute the required number of rovers at the horizon:
-
-```math
-R_{\text{req}}(t) = 
-\left\lceil
-\frac{S_{\text{target}}(t+H)}{p_{\text{eff}}}
-\right\rceil
-```
-
-where
-
-```math
-p_{\text{eff}} = p \times a \times u
-```
-
-with:
-- $p$ = nominal productivity per rover,  
-- $a$ = availability factor (reliability),  
-- $u$ = utilization factor (power / crew / comms limitations).
-
----
-
-### Forecasted Active Rovers
-
-Estimate how many rovers will be operational when the new batch arrives:
-
-```math
-R_{\text{fore}}(t) =
-R_{\text{active}}(t)
-- \text{Losses}(t \!\to\! t+H)
-+ \sum_{i:\,m_i \le t+H} q_i
-```
-
-where each $(m_i, q_i)$ is a **pipeline order**—a batch of $q_i$ rovers scheduled to arrive at month $m_i$.
-
----
-
-### Ordering Rule
-
-The number of rovers to order at month $t$ is:
-
-```math
-q(t) =
-\max\!\Big(
-0,\;
-\big\lceil(1+\beta)R_{\text{req}}(t)\big\rceil
-- R_{\text{fore}}(t)
-\Big)
-```
-
-Each order is placed immediately and added to the logistics pipeline with expected arrival time $t + L$.
-
----
-
-## Pipeline Orders
-
-A **pipeline order** represents any rover batch currently under construction, en route, or pending deployment.
-
-```math
-\text{pipeline\_arrivals}
-= \{ (m_i, q_i)\ |\ m_i > t,\, q_i > 0 \}
-```
-
-The controller consults this list each time step to avoid over-ordering and to forecast future fleet strength.
-
-When the simulation time $t'$ reaches $m_i$, the corresponding batch $q_i$ is activated:
-
-```math
-R_{\text{active}}(t') \;{+}{=}\; q_i
-```
-
-and the entry is removed from the pipeline list.
-
----
-
-## Receding-Horizon Control
-
-At every time step:
-
-1. **Look ahead** by $H=L$.  
-2. **Compute** the future target $S_{\text{target}}(t+H)$.  
-3. **Determine** required rovers $R_{\text{req}}(t)$.  
-4. **Forecast** expected rovers $R_{\text{fore}}(t)$.  
-5. **Order** $q(t)$ rovers to fill the gap.  
-6. **Advance** one month and repeat.
-
-This creates a self-correcting loop (similar to Model Predictive Control) that adapts to failures, delays, or productivity changes.
-
-### System Model
-
-Let the system evolve as:
-
-```math
-x_{t+1} = f(x_t, u_t)
-```
-
-where:
-- $x_t$: system state at time $t$ (e.g., active rovers, science rate, resources)
-- $u_t$: control action (e.g., new rover orders)
-- $f(\cdot)$: transition function (simulated system or empirical model)
-
-### Optimization at Each Time Step
-
-At time $t$, solve:
-
-```math
-\begin{align}
-\min_{u} \quad & J_t = \sum_{k=0}^{H-1} \left[ (x_{t+k|t} - x_{t+k}^*)^T Q (x_{t+k|t} - x_{t+k}^*) + u_{t+k|t}^T R u_{t+k|t} \right] \\
-\text{s.t.} \quad & x_{t+k+1|t} = f(x_{t+k|t}, u_{t+k|t}), \\
-& x_{t+k|t} \in \mathcal{X}, \quad u_{t+k|t} \in \mathcal{U}
-\end{align}
-```
-
-Where:
-- $H$: horizon length (in months)
-- $x^*$: desired trajectory or target (e.g., doubling curve)
-- $Q, R$: weighting matrices penalizing deviation and control effort
-- $\mathcal{X}, \mathcal{U}$: constraints (resource, logistics, production capacity)
-
-### Control Application
-
-After solving:
-
-1. Apply only the first control action $u_{t|t}^*$.
-2. At $t+1$, update $x_{t+1}$, shift the horizon, and repeat.
-
-This receding-horizon approach provides robust adaptive control that continuously re-optimizes based on the current state, handling uncertainties such as rover failures, resource shortages, and production delays.
-
----
-
-## Example Scenario
-
-| Parameter | Value |
-|------------|-------|
-| $S_0$ | 100 units / month |
-| $p_{\text{eff}}$ | 10 units / rover / month |
-| $L=H$ | 1 month |
-| $\beta$ | 0.1 |
-| $R_{\text{active}}(0)$ | 10 rovers |
-
-At month 5:
-
-```math
-\begin{align}
-S_{\text{target}}(6) &= 100 \times 2^{6/6} = 200 \\
-R_{\text{req}}(5) &= \lceil 200 / 10 \rceil = 20 \\
-R_{\text{fore}}(5) &= 10 - 1 + 5 = 14 \quad (\text{one failure, five in pipeline}) \\
-q(5) &= (1.1 \times 20) - 14 = 8
-\end{align}
-```
-
-→ **Order 8 rovers** for delivery at month 6.
-
----
-
-## Pseudocode Implementation
-
-```python
-def order_rovers(t, S0, peff, L=1, beta=0.1,
-                 R_active=0, pipeline_arrivals=[], expected_losses=0):
-    H = L
-    S_target = S0 * (2 ** ((t + H) / 6.0))
-    R_req = math.ceil(S_target / peff)
-
-    arrivals_by_H = sum(q for (m, q) in pipeline_arrivals if m <= t + H)
-    R_fore = R_active - expected_losses + arrivals_by_H
-
-    q = max(0, math.ceil((1 + beta) * R_req) - R_fore)
-    return q
-```
-
----
-
-## Refinement: Utilization-Aware Rover Ordering
-
-### Problem Identified
-
-The baseline policy (Sections 1-6) orders rovers based purely on a mathematical growth curve. However, it does **not** account for actual fleet utilization:
-
-- Fleet has 90 rovers total, but only 20 are operational (22% utilization)
-- Policy still orders more rovers to maintain exponential growth
-- Resources are wasted on unused fleet capacity
-
-**Key Insight:** If current rovers are not being fully utilized, ordering new rovers without understanding *why* the current ones are idle is inefficient.
-
-### Refinement Mechanism
-
-Add a **utilization gate** to the rover ordering decision:
-
-```
-utilization_ratio = operational_rovers / total_rovers
-
-if utilization_ratio >= threshold (default: 70%):
-    apply standard rover ordering algorithm (Sections 2-6)
-else:
-    reduce growth_rate from 2.0 → 0.5
-    defer rover ordering (track but don't request)
-    log: "Utilization too low, deferring q rovers"
-```
-
-**Result:** The growth algorithm still calculates `rovers_needed_for_growth`, but the policy layer (via `ScienceGrowthUtilizationPolicy`) decides whether to actually order them.
+Here $b$ is a dimensionless production multiplier over the growth duration, not an annual percentage or an exponential growth coefficient. A multiplier of two describes doubling; one describes a constant target; one-half describes a declining target for a fixed reference output.
 
 ### Configuration
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `utilization_threshold` | 0.70 (70%) | Min operational/total ratio to enable full ordering |
-| `reduced_growth_rate` | 0.5 | Growth rate when utilization is low |
-| `normal_growth_rate` | 2.0 | Growth rate when utilization is healthy |
+| Setting | Default | Interpretation |
+|---|---|---|
+| Utilization threshold $v_{\min}$ | $0.70$ | Fraction in $[0,1]$ |
+| Normal multiplier | $2.0$ | Positive target multiplier |
+| Reduced multiplier | $0.5$ | Positive target multiplier selected below threshold |
+| Growth duration $T$ | 180 simulated days | Converted to simulation steps |
+| Affected sector | Science | Missing sector is skipped |
 
-### Metrics Exposed
+With $\Delta h>0$ simulated hours per step:
 
-Track the gap between theory and practice:
+$$
+T=\frac{180\times24}{\Delta h}.
+$$
 
-- `rovers_needed_for_growth`: Calculated demand (from algorithm)
-- `rovers_in_pipeline`: Actually ordered (subject to utilization gate)
-- `utilization_ratio`: Current operational/total
-- **Gap** = `rovers_needed_for_growth` - `rovers_in_pipeline` (diagnostic signal)
+The duration is currently fixed by the policy, while the threshold and multipliers are policy settings. Missing operational and total counts fall back to zero and one respectively. If the sector cannot accept growth control, the decision is reported without applying it. There is no smoothing or separate recovery threshold, so decisions can alternate near the threshold.
 
-When utilization is low, gap > 0, signaling that growth is deferred pending fleet recovery.
-
-### Architecture
-
-**Sector** (`science_sector.py`):
-- Pure algorithm: calculates rovers needed
-- Executes decisions: orders rovers based on growth rate set by policy
-
-**Policy** (`science_policies.py`, `ScienceGrowthUtilizationPolicy`):
-- Observes metrics: gets utilization ratio
-- Decides: chooses normal or reduced growth rate
-- Acts: calls `control_science_growth_rate()` on sector
-
-This separation keeps policy logic (decision-making) distinct from execution (sector operations).
-
-### Future Refinements
-
-- **Predictive utilization:** Forecast future utilization trends; adjust growth rate preemptively
-- **Differentiated thresholds:** Different sectors have different "healthy" utilization targets
-- **Root cause investigation:** Log why rovers are idle (power deficit? resource bottleneck? failures?)
-- **Cost of idle capacity:** Factor maintenance cost of inactive rovers into growth rate decisions
-- **Wire up `rovers_needed_for_growth`:** `ScienceGrowthUtilizationPolicy.apply()` reads `metrics.get("rovers_needed_for_growth", 0)`, but `ScienceSector.get_metrics()` never populates that key — `_apply_growth_algorithm`'s `R_req` is computed and logged but not exposed through metrics, so the policy's gap diagnostic always reads 0.
-- **`ScienceProductionRate` is dead code:** `PLCY-GROWTH-SCIENCE-RATE` (in `science_policies.py`) is not registered in `PolicyEngine.__init__`; `ScienceGrowthUtilizationPolicy` is the policy actually driving `control_science_growth_rate()`.
-
-## Future Enhancements (ML/DL)
-
-- **Dynamic Productivity Adjustment**: Update $p_{\text{eff}}$ based on real-time rover performance.
-- **Multi-Resource Constraints**: Factor in power, crew, and material availability.
-- **Failure Prediction**: Use historical failure rates to improve loss forecasting.
-- **Variable Lead Times**: Account for different manufacturing speeds or supply chain disruptions.
-- **Full MPC Implementation**: Implement the complete optimization formulation with $Q$ and $R$ matrices for more sophisticated control.
-
-### Reinforcement Learning Approaches
-
-1. **RL for Adaptive Control**: Replace the simple receding-horizon controller with an RL agent that learns optimal rover ordering policies.
-
-```python
-from stable_baselines3 import PPO, SAC
-import gymnasium as gym
+```mermaid
+flowchart TD
+    A[Read latest operational and total rover counts] --> B{Utilization at or above threshold?}
+    B -- Yes --> C[Select normal multiplier]
+    B -- No --> D[Select reduced multiplier]
+    C --> E[Calculate future production target and effective productivity]
+    D --> E
+    E --> F[Estimate required fleet]
+    F --> G[Subtract forecast fleet including pending requests]
+    G --> H[Limit request by remaining pipeline capacity]
+    H --> I{Positive request?}
+    I -- Yes --> J[Request rover construction; increase pipeline count]
+    I -- No --> K[Keep existing fleet and pending requests]
+    J --> L[Reassess after next activity interval]
+    K --> L
+    L --> A
 ```
 
-2. **Time Series Forecasting**: Predict future science production rates and power demands more accurately.
+## Production target and fleet demand
 
-3. **Anomaly Detection**: Predict when rovers are likely to fail based on usage patterns.
+### Description and logic
 
-4. **Multi-Armed Bandit**: If rovers can do different science tasks, use contextual bandits to learn which tasks yield most value.
+Project production to a planning horizon, divide by estimated output per rover, and round up to a whole fleet. This is a repeated forecasting rule. Model predictive control additionally solves a constrained optimization problem [2]; the current policy does not perform that optimization.
 
-5. **Graph Neural Networks**: If rovers interact or share resources, use GNNs to optimize coordination.
+This section defines the growth-planning equations. Rover operation, power allocation, production history, and growth-rate measurement are described in [Science Sector](../sectors/science_sector.md).
 
-```python
-import torch
-import torch.nn as nn
-from torch_geometric.nn import GCNConv
-```
+### Math
 
-6. **Imitation Learning**: Bootstrap RL with expert demonstrations (your current heuristic policy).
+For current simulation step $t$, horizon $H$, and production reference $S_{\mathrm{ref}}$:
 
-```python
-from imitation.algorithms import bc
-```
+$$
+S_{\mathrm{target}}=S_{\mathrm{ref}}\,b^{(t+H)/T}.
+$$
+
+The current reference is production at the beginning of the retained measurement window, with current production used when a positive reference is unavailable. However, the exponent uses absolute simulation time, not elapsed time from that window's start. Consequently, this is not a consistently rebased exponential trajectory and should not be described as guaranteed doubling every 180 days.
+
+Estimated productivity is:
+
+$$
+p_{\mathrm{eff}}=p\,a\,(1-\theta),
+\qquad
+a=\begin{cases}
+N_o/N, & N>0,\\
+1, & N=0,
+\end{cases}
+$$
+
+$$
+N_{\mathrm{req}}=\begin{cases}
+\left\lceil S_{\mathrm{target}}/p_{\mathrm{eff}}\right\rceil,
+& p_{\mathrm{eff}}>0,\\
+0, & p_{\mathrm{eff}}\leq0.
+\end{cases}
+$$
+
+Here $p$ is nominal science output per rover per step and $\theta$ is the dust restriction. Production and productivity must use the same time basis. The operational fraction $a$ can already reflect dust restrictions; multiplying it by $1-\theta$ can count the same restriction twice. Protected rover capacity is not separately represented in this estimate.
+
+### Configuration
+
+| Setting | Current value or source |
+|---|---|
+| Planning horizon $H$ | Default 60 steps; independently configurable |
+| Nominal productivity $p$ | First configured rover type; fallback 0.5 science units per rover per step |
+| Production reference | Measured production history |
+| Operational fraction $a$ | Recomputed from current rover status |
+| Dust restriction $\theta$ | Supplied by [Environmental Policies](environmental_policies.md) |
+
+Use $H\geq0$, $T>0$, and consistent step units. The horizon is not automatically set equal to delivery lead time. Zero productivity produces zero calculated demand as a fallback; it does not mean the production target is satisfied. A zero production reference also prevents this rule from generating a positive target on its own.
+
+## Fleet forecast and construction requests
+
+### Description and logic
+
+Estimate future fleet capacity from total rovers, expected losses, and outstanding requests. Add a safety margin to required capacity, subtract the forecast fleet, and cap new requests by available pipeline space. Submit one construction request per rover and increase the pending count immediately.
+
+All outstanding requests count toward the forecast, regardless of expected arrival date. Completed construction adds rovers and reduces the pending count; an assumed delivery date does not activate them automatically.
+
+### Math
+
+Let $P$ be pending rovers, $\ell$ expected losses, $\beta$ the safety margin, and $C$ maximum pending capacity:
+
+$$
+N_{\mathrm{fore}}=\max(0,N-\ell+P),
+$$
+
+$$
+q_{\mathrm{needed}}=
+\max\left(0,\left\lceil(1+\beta)N_{\mathrm{req}}\right\rceil-N_{\mathrm{fore}}\right),
+$$
+
+$$
+q_{\mathrm{ordered}}=\min(q_{\mathrm{needed}},C-P),
+\qquad 0\leq P\leq C.
+$$
+
+For positive orders, the pending count becomes:
+
+$$
+P^{+}=P+q_{\mathrm{ordered}}.
+$$
+
+The capacity equation assumes a valid pending count. If pending capacity already exceeds the limit, the current calculation can yield a negative capped quantity; only positive quantities generate construction requests.
+
+### Configuration
+
+| Setting | Default | Interpretation |
+|---|---|---|
+| Safety margin $\beta$ | $0.10$ | Nonnegative fractional buffer on required fleet |
+| Pending capacity $C$ | 10 rovers | Nonnegative integer limit |
+| Expected losses $\ell$ | Zero | Current static estimate; no automatic failure forecast |
+| Nominal lead time | One, described as a month | Reporting assumption; does not schedule completion or filter pending arrivals |
+
+The lead-time label is inconsistent with the step-based time used in its reported arrival estimate. Delivery timing must be taken from construction completion, not from that estimate.
+
+For example, if required fleet is 20, forecast fleet is 14, the safety margin is 10%, and five of ten pipeline slots are occupied:
+
+$$
+q_{\mathrm{needed}}=22-14=8,
+\qquad q_{\mathrm{ordered}}=\min(8,10-5)=5.
+$$
+
+## Fixed-growth alternative
+
+### Description and logic
+
+The optional fixed-growth policy selects a constant multiplier without inspecting utilization. It then invokes the same fleet-demand rule described above. It is not active in the default roster and is not merely a passive monitor.
+
+### Math and configuration
+
+Its current settings are:
+
+$$
+b=2,\qquad T=\frac{180\times24}{\Delta h}.
+$$
+
+These are fixed policy values. Running this policy alongside utilization adjustment can trigger two ordering calculations in the same cycle; later calculations see earlier pending requests. Policy ordering and error handling follow [Policy Engine](policy_engine.md).
+
+## Decision reporting
+
+The active policy reports its utilization decision and affected sector. Fleet measurements expose operational and total counts, pending rovers, production, and estimated productivity. Calculated unmet rover demand is not currently included in those measurements, so the policy's reported deferred-demand count falls back to zero. It is not evidence that demand is absent.
+
+Assess realized growth from subsequent production and completed deliveries. Selecting a multiplier or issuing construction requests does not establish that the production target is achievable under power, dust, or manufacturing constraints.
+
+## References
+
+1. Spanovich, N., et al. (2022). [Balancing Predictive and Reactive Science Planning for Mars 2020 Perseverance](https://ntrs.nasa.gov/citations/20230006994). NASA/JPL preprint. Evidence for combining advance planning with current rover state and resource constraints.
+2. do-mpc project. [Basics of Model Predictive Control](https://www.do-mpc.com/en/develop/theory_mpc.html). Technical formulation of finite-horizon prediction and constrained optimization, used here to distinguish MPC from the current forecasting rule.
